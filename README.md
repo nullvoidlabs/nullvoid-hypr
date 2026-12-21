@@ -55,6 +55,21 @@ This works from a TTY (Ctrl+Alt+F3) if the desktop ever won't start. A restore s
 | `Super+Escape` · `Super+X` | Lock · power menu |
 | `Print` (`Shift`/`Alt`) | Screenshot region (screen / window) → clipboard + `~/Pictures/Screenshots` |
 
+### Sync between computers
+
+Install from a fresh clone on each machine. Open **Super+I → GitHub** to compare the installed desktop with the public `nullvoidlabs/nullvoid-hypr` repository on `main`. Sync runs only when requested.
+
+1. On the source computer, choose **Check changes**. Review the selected files and commit message, then choose **Push to GitHub** and confirm. Publishing requires GitHub write access and a working SSH key on that computer.
+2. On the other computer, choose **Pull from GitHub**. The preview uses HTTPS and works without a GitHub login. Click a filename to see the lines that will change. Review scripts and Lua carefully because the desktop can execute them.
+3. Choose **Apply selected** and confirm. Reopen Settings after updating the app. Restart any other updated apps to load their new code.
+
+Only files changed on the source side are selected automatically. **Both edited** means the same file changed on both computers. **Unverified** means this computer lacks a common version. Leave either unchecked to preserve it or explicitly select it to replace the entire destination file. The panel does not merge individual lines. If the branch changes during review, refresh the preview.
+
+Sync covers 24 managed files, including the portable desktop preset, the marked quick tools block in `user.lua`, the NullVoid apps and desktop configuration. Monitor pins, keyboard layout, wallpaper paths, lock artwork, other personal Lua overrides and Obsidian data remain local. Local deletions, new unmanaged files, installer updates and packages require separate attention.
+
+Each pull stores private originals under `~/.local/share/nullvoid/github/backups/`. Use **Open pull backups** to find them. Each folder contains a manifest mapping saved files to their original paths. The panel attempts to restore completed writes if a later write fails.
+
+
 ### Notifications
 
 Press **Super+Ctrl+N** or select the bell in Control Center. Type to search applications, titles and messages. Press **Ctrl+R** to refresh. Press **Esc** or repeat the shortcut to close. The list reads the current Mako history buffer and filters out NullVoid volume and brightness overlays. History is never saved by the panel.
@@ -148,7 +163,7 @@ nvctl doctor                            # health check
 
 ```bash
 python3 tests/check_config.py                    # Lua config × Hyprland 0.55/0.56/0.57 registries (60 runs)
-python3 -m pytest tests/test_nvcore.py                         # backend unit tests
+python3 -m pytest tests/test_nvcore.py tests/test_sync.py                         # backend unit tests
 bash tests/sandbox_install_test.sh "$(command -v Hyprland)"   # install → reinstall → bad-config → restore
 ```
 

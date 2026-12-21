@@ -95,6 +95,7 @@ detect_distro() {
 
 # command:fedora-pkg:arch-pkg
 PKG_MAP=(
+    git:git:git
     waybar:waybar:waybar kitty:kitty:kitty fuzzel:fuzzel:fuzzel mako:mako:mako
     swaylock:swaylock:swaylock pandoc:pandoc:pandoc
     nmcli:NetworkManager:networkmanager nm-connection-editor:nm-connection-editor:nm-connection-editor hypridle:hypridle:hypridle hyprsunset:hyprsunset:hyprsunset
@@ -368,6 +369,8 @@ main() {
         exit 6
     fi
     live_check "$backup"
+    PYTHONPATH="$SHARE/lib" python3 -B -c 'from pathlib import Path; import sys, nvsync; nvsync.installed(Path(sys.argv[1]))' "$REPO" \
+        || nv_warn "Sync history unavailable. Review unverified files in Settings before syncing."
     cat <<EOF
 
   NullVoid $NV_VERSION installed.

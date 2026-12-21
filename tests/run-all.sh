@@ -15,7 +15,7 @@ python3 -m py_compile share/lib/*.py
 python3 -c "import ast; [ast.parse(open(f).read(), f) for f in ['bin/nvctl', 'bin/nv-settings', 'bin/nv-panel', 'bin/nv-console-bridge']]" && echo "ok"
 
 step "unit tests"
-python3 -m pytest -q tests/test_nvcore.py
+python3 -m pytest -q tests/test_nvcore.py tests/test_sync.py
 
 if python3 -c 'import gi; gi.require_version("Adw", "1")' 2>/dev/null && command -v Xvfb >/dev/null; then
     step "settings app (Xvfb): widget wiring + display page"

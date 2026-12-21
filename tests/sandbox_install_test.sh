@@ -98,6 +98,7 @@ grep -q -- '-- my tweak' "$C/hypr/user.lua" || fail "user.lua not preserved on r
 [[ "$(grep -c 'Notification history' "$C/hypr/user.lua")" == 1 ]] || fail "history binding missing or duplicated"
 grep -Fxq "image=$C/swaylock/nullvoid.png" "$C/swaylock/config" || fail "lock image path"
 grep -q 'pidof swaylock' "$C/hypr/hypridle.conf" || fail "wrong locker"
+[[ -s "$HOME/.local/share/nullvoid/github/common.json" ]] || fail "missing sync baseline"
 pass "reinstall preserves settings.json and user.lua"
 
 # ── 3. a failing verify changes nothing ─────────────────────────────────────
