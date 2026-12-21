@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 import nvcore as nv
@@ -251,16 +252,22 @@ class Publisher:
             raise RuntimeError((reason.strip().splitlines() or ["Git failed. Refresh and retry."])[-1][:250])
         return result.stdout
 
-    def latest(self):
+    def latest(self, background=False):
         self.repo.mkdir(exist_ok=True, parents=True, mode=0o700)
         if not (self.repo / "HEAD").exists():
             self.git("init", "--bare", "-q")
+        if background:
+            # A concurrent manual preview or push must keep its own FETCH_HEAD.
+            ref = "refs/nullvoid/login"
+            self.git("fetch", "--no-tags", "--quiet", "--no-write-fetch-head",
+                     FETCH, f"{BRANCH}:{ref}")
+            return self.git("rev-parse", ref).decode().strip()
         self.git("fetch", "--no-tags", "--quiet", FETCH, BRANCH)
         return self.git("rev-parse", "FETCH_HEAD").decode().strip()
 
-    def review(self, pulling=False):
+    def review(self, pulling=False, *, background=False):
         files = snapshot(self.paths)
-        base = self.latest()
+        base = self.latest(background=background)
         tracked = set(self.git("ls-tree", "-r", "--name-only", base).decode().splitlines())
         changes, diffs, kinds, equal = {}, {}, {}, {}
         previous = common(self.paths)
@@ -276,6 +283,8 @@ class Publisher:
             prior = previous.get(name)
             kinds[name] = ("Unverified" if prior is None else "Incoming" if digest(text)==prior
                            else "Local edits" if digest(old)==prior else "Both edited")
+            if background:
+                continue
             if pulling:
                 text,old = old,text
             patch = list(difflib.unified_diff(old.splitlines(True), text.splitlines(True),
@@ -284,7 +293,8 @@ class Publisher:
                 raise ValueError(f"Private path or possible credential in {name}. Remove it before publishing.")
             changes[name] = text
             diffs[name] = "".join(line if line.endswith("\n") else line+"\n\\ No final newline\n" for line in patch)
-        remember(self.paths,equal)
+        if not background:
+            remember(self.paths,equal)
         return Review(base, changes, diffs, "share/lib/nvsync.py" not in tracked, pulling, files, kinds)
 
     def pull(self, review, selected, live=True):
@@ -361,6 +371,61 @@ class Publisher:
         return commit
 
 
+def login_enabled(paths):
+    return not (paths.share / "github/login-check.disabled").exists()
+
+
+def set_login_enabled(paths, enabled):
+    flag = paths.share / "github/login-check.disabled"
+    if enabled:
+        flag.unlink(missing_ok=True)
+    else:
+        flag.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flag.touch(mode=0o600)
+
+
+def notify_updates(paths, kinds):
+    incoming = sum(kind == "Incoming" for kind in kinds.values())
+    conflicts = sum(kind == "Both edited" for kind in kinds.values())
+    total = incoming + conflicts
+    if not total:
+        return
+    title = "NullVoid updates available"
+    body = f"GitHub has changes to {total} managed file{'s' if total != 1 else ''}."
+    if conflicts:
+        body += f" {conflicts} edited on both machines."
+    body += "\nSuper+I → GitHub → Pull from GitHub"
+    result = nv.run(["notify-send", "-a", "NullVoid", "-i", "software-update-available",
+                     "-t", "12000", "--action=default=Review changes", "--", title, body],
+                    timeout=20)
+    if result.returncode == 0 and result.stdout.strip() == "default":
+        nv.spawn([str(paths.bin / "nv-settings"), "--page", "github"])
+    elif result.returncode not in (0, 127):
+        # Older libnotify versions may not support actions.
+        nv.notify(title, body, timeout_ms=12000)
+
+
+def login_check(publisher):
+    """One detached check. Give the session and network time to start."""
+    paths = publisher.paths
+    for delay in (8, 20, 60):
+        if not login_enabled(paths):
+            return
+        time.sleep(delay)
+        if not login_enabled(paths):
+            return
+        try:
+            review = publisher.review(pulling=True, background=True)
+        except RuntimeError:  # Git could not reach the remote yet.
+            continue
+        except (OSError, ValueError):
+            # Missing local tools or unreviewable files do not imply an update.
+            return
+        if login_enabled(paths):
+            notify_updates(paths, review.kinds)
+        return
+
+
 def github_page(window):
     import threading
     from gi.repository import Adw, GLib, Gtk, Gdk
@@ -398,6 +463,20 @@ def github_page(window):
     link = Gtk.LinkButton.new_with_label("https://github.com/"+PROJECT, "Open repository")
     info.add(link)
     backend = Publisher()
+    login = Adw.SwitchRow(title="Check for updates at login",
+                          subtitle="Notify me about GitHub changes on this computer. Apply updates manually.")
+    login.set_active(login_enabled(backend.paths))
+
+    def toggle_login(row, *_):
+        try:
+            set_login_enabled(backend.paths, row.get_active())
+        except OSError as exc:
+            with row.handler_block(toggle_id):
+                row.set_active(login_enabled(backend.paths))
+            window.toast(str(exc))
+
+    toggle_id = login.connect("notify::active", toggle_login)
+    repo.add(login)
     backup_root = backend.paths.share / "github/backups"
     backups = Gtk.LinkButton.new_with_label(backup_root.as_uri(), "Open pull backups")
     backups.set_visible(backup_root.is_dir())
@@ -565,3 +644,7 @@ def github_page(window):
     pull.connect("clicked", lambda *_:start(incoming=True))
     push.connect("clicked", confirm)
     return page
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--login-check"]:
+    login_check(Publisher())

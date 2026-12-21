@@ -57,7 +57,9 @@ This works from a TTY (Ctrl+Alt+F3) if the desktop ever won't start. A restore s
 
 ### Sync between computers
 
-Install from a fresh clone on each machine. Open **Super+I → GitHub** to compare the installed desktop with the public `nullvoidlabs/nullvoid-hypr` repository on `main`. Sync runs only when requested.
+Install from a fresh clone on each machine. Open **Super+I → GitHub** to compare the installed desktop with the public `nullvoidlabs/nullvoid-hypr` repository on `main`. Pulls and pushes run only when requested.
+
+On login, NullVoid checks the public branch over HTTPS in the background. It waits eight seconds, then retries after 20 and 60 seconds if GitHub is unreachable. A notification appears when a managed file has incoming changes, including edits made on both computers. Click it to open GitHub settings, then choose **Pull from GitHub** to review. The check never applies changes. Turn it off for just this computer with **Check for updates at login**. No service keeps running after the check.
 
 1. On the source computer, choose **Check changes**. Review the selected files and commit message, then choose **Push to GitHub** and confirm. Publishing requires GitHub write access and a working SSH key on that computer.
 2. On the other computer, choose **Pull from GitHub**. The preview uses HTTPS and works without a GitHub login. Click a filename to see the lines that will change. Review scripts and Lua carefully because the desktop can execute them.

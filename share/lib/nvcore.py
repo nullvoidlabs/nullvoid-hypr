@@ -17,6 +17,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -1761,6 +1762,10 @@ def session_start(paths: Paths | None = None) -> list[str]:
     except SettingError:
         pass
     nl_sync(s)
+    # hyprland.start runs once per session. Keep network work off the startup path.
+    checker = paths.share / "lib/nvsync.py"
+    if in_hyprland() and checker.is_file() and not (paths.share / "github/login-check.disabled").exists():
+        spawn([sys.executable, "-B", str(checker), "--login-check"])
     return started
 
 

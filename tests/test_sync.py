@@ -122,3 +122,64 @@ def test_rollback(tmp_path,monkeypatch):
     with pytest.raises(OSError,match="disk full"):
         sync.apply_files(nv.Paths(tmp_path),{a:"new",b:"new"})
     assert (a.read_text(),b.read_text())==("first","second")
+
+
+def test_login_notifications(pair, monkeypatch):
+    a,b = pair
+    calls, launches = [], []
+    monkeypatch.setattr(sync.time,"sleep",lambda _:None)
+    def invoke(args,timeout):
+        calls.append(args)
+        return subprocess.CompletedProcess(args,0,"default\n","")
+    monkeypatch.setattr(nv,"run",invoke)
+    monkeypatch.setattr(nv,"spawn",launches.append)
+    previous = sync.common(b.paths)
+    sync.login_check(b)
+    edit(b,"bin/nv-panel","# local\n")
+    sync.login_check(b)
+    assert not calls
+    edit(a,"bin/nv-panel","# elsewhere\n")
+    edit(a,"bin/nvctl","# incoming\n")
+    send(a)
+    before = sync.snapshot(b.paths)
+    sync.login_check(b)
+    assert len(calls)==1 and calls[0][0]=="notify-send"
+    assert "2 managed files" in calls[0][-1] and "1 edited on both" in calls[0][-1]
+    assert launches==[[str(b.paths.bin/"nv-settings"),"--page","github"]]
+    assert sync.snapshot(b.paths)==before and sync.common(b.paths)==previous
+    sync.set_login_enabled(b.paths,False)
+    assert sync.login_enabled(a.paths) and not sync.login_enabled(b.paths)
+    sync.login_check(b)
+    assert len(calls)==1
+    sync.set_login_enabled(b.paths,True)
+    r=b.review(True)
+    b.pull(r,list(r.changes),live=False)
+    sync.login_check(b)
+    assert len(calls)==1
+
+
+def test_login_network_retry(pair,monkeypatch):
+    publisher,_=pair
+    delays=[]
+    monkeypatch.setattr(sync.time,"sleep",delays.append)
+    def offline(**kwargs):
+        raise RuntimeError("offline")
+    monkeypatch.setattr(publisher,"review",offline)
+    monkeypatch.setattr(sync,"notify_updates",lambda *_:pytest.fail("unexpected notification"))
+    sync.login_check(publisher)
+    assert delays==[8,20,60]
+
+
+def test_session_starts_checker(pair,monkeypatch):
+    a,_=pair
+    calls=[]
+    monkeypatch.setattr(nv,"spawn",calls.append)
+    monkeypatch.setattr(nv,"in_hyprland",lambda:True)
+    monkeypatch.setattr(nv,"have",lambda _:False)
+    monkeypatch.setattr(nv,"nl_sync",lambda _:None)
+    monkeypatch.setattr(nv,"POLKIT_AGENTS",[])
+    nv.session_start(a.paths)
+    assert calls==[[sys.executable,"-B",str(a.paths.share/"lib/nvsync.py"),"--login-check"]]
+    sync.set_login_enabled(a.paths,False)
+    nv.session_start(a.paths)
+    assert len(calls)==1
