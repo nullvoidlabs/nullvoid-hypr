@@ -82,6 +82,8 @@ Use native OBS Studio with Lua scripting, PipeWire screen capture and the Hyprla
 | Super+R while recording | Pause or resume the same file. |
 | Super+Ctrl+R | Stop and finalize the recording, or cancel a pending selection. |
 
+Waybar shows a red **● REC** timer beside the clock during a NullVoid recording. Left-click to pause or resume, and right-click to stop and save. The amber **Ⅱ PAUSED** timer excludes time spent paused. It survives Waybar reloads and disappears when recording ends. If you pulled the update while the shortcut OBS instance was running, stop recording and exit that tray instance once so the new bridge loads on the next launch.
+
 The picker offers the targets supported by the installed portal. Choose a workspace, window, monitor or region. A monitor captures everything visible on that display, potentially including notifications. Press Super+R again to retry a cancelled selection. Pending selections time out after two minutes.
 
 The first shortcut launches a separate OBS tray instance using a temporary collection. It copies your current profile’s recording settings and global audio devices, including their mute states. Audio is independent of the visual selection. Existing scene overlays and per-scene sources are excluded. The shortcut controls only this instance. Quit it from the tray when finished or to pick up new OBS preferences. Your next shortcut will recreate it.

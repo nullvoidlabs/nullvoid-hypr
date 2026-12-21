@@ -51,6 +51,7 @@ def test_no_recording_without_selection(tmp_path):
 local tick
 os.execute=function() return 0 end
 obslua=setmetatable({
+    os_gettime_ns=function() return 1000000000 end,
     timer_add=function(fn) tick=fn end,
     obs_frontend_get_current_scene=function() return {} end,
     obs_source_get_name=function() return "NullVoid Capture" end,
@@ -82,3 +83,35 @@ tick()
 assert(phase=="idle" and not source)
 ''')
     subprocess.run([lua,str(script)],env={"NULLVOID_REC_DIR":str(tmp_path)},check=True)
+
+
+def test_waybar_recording_timer(tmp_path,monkeypatch):
+    indicator = ctl["recording_indicator"]
+    monkeypatch.setitem(indicator.__globals__, "recording_alive", lambda _:True)
+    timer = tmp_path/"timer"
+    assert indicator(tmp_path)["text"]==""
+    monkeypatch.setattr(ctl["time"],"monotonic_ns",lambda:9_000_000_000)
+    timer.write_text("recording 58000000000 6000000000")
+    assert indicator(tmp_path)["text"].endswith("01:01")
+    timer.write_text("paused 61200000000 0")
+    frozen = indicator(tmp_path)
+    assert frozen["class"]=="paused" and frozen["text"].endswith("01:01")
+    monkeypatch.setattr(ctl["time"],"monotonic_ns",lambda:3609_000_000_000)
+    assert indicator(tmp_path)==frozen
+    timer.write_text("recording 61200000000 9000000000")
+    assert indicator(tmp_path)["text"].endswith("01:01:01")
+    monkeypatch.setitem(indicator.__globals__, "recording_alive", lambda _:False)
+    assert indicator(tmp_path)["text"]==""
+
+
+def test_waybar_controls(tmp_path,monkeypatch):
+    nv=ctl["nv"]
+    paths=nv.Paths(tmp_path)
+    cfg=nv.gen_waybar_config(nv.DEFAULTS,paths)
+    assert "custom/record" in cfg["modules-center"]
+    record=cfg["custom/record"]
+    assert record["on-click"].endswith("nvctl record pause")
+    assert record["on-click-right"].endswith("nvctl record stop")
+    monkeypatch.setenv("XDG_RUNTIME_DIR",str(tmp_path))
+    ctl["cmd_record"](["pause"])
+    assert not (tmp_path/"nullvoid-obs/request").exists()

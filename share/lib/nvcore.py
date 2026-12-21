@@ -691,7 +691,7 @@ def gen_waybar_config(s: dict, paths: Paths) -> dict:
         "exclusive": True,
         "reload_style_on_change": True,
         "modules-left": ["custom/launcher", "hyprland/workspaces", "hyprland/window"],
-        "modules-center": ["clock"],
+        "modules-center": ["clock", "custom/record"],
         "modules-right": right,
         "custom/launcher": {"format": "\u25c8", "tooltip-format": "Apps (Super+Space)", "on-click": "fuzzel"},
         "hyprland/workspaces": {
@@ -713,6 +713,11 @@ def gen_waybar_config(s: dict, paths: Paths) -> dict:
                 },
             },
             "actions": {"on-scroll-up": "shift_up", "on-scroll-down": "shift_down", "on-click-right": "mode"},
+        },
+        "custom/record": {
+            "exec": f"{ctl} bar record", "return-type": "json", "exec-on-event": False,
+            "hide-empty-text": True, "restart-interval": 3,
+            "on-click": f"{ctl} record pause", "on-click-right": f"{ctl} record stop",
         },
         "custom/music": {
             "exec": f"{ctl} bar music", "return-type": "json", "escape": False,

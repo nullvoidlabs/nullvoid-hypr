@@ -33,7 +33,7 @@ tooltip label { color: @text; padding: 4px 6px; }
     padding: 0 6px;
 }
 
-#custom-launcher, #workspaces, #window, #clock, #custom-music, #custom-focus,
+#custom-launcher, #workspaces, #window, #clock, #custom-record, #custom-music, #custom-focus,
 #cpu, #memory, #custom-gpu, #battery, #pulseaudio, #network, #bluetooth, #tray,
 #custom-night, #custom-settings, #custom-power {
     padding: 0 9px;
@@ -83,6 +83,12 @@ window#waybar.empty #window { background: transparent; padding: 0; margin: 0; }
     letter-spacing: 0.3px;
     padding: 0 12px;
 }
+
+#custom-record { font-weight: 700; }
+#custom-record.recording { color: @red; background: alpha(@red, 0.14); }
+#custom-record.paused { color: @yellow; background: alpha(@yellow, 0.14); }
+#custom-record.recording:hover { background: alpha(@red, 0.25); }
+#custom-record.paused:hover { background: alpha(@yellow, 0.25); }
 
 /* ── right ───────────────────────────────────────────── */
 #custom-music { color: @text; }

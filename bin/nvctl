@@ -37,7 +37,7 @@ nvctl — NullVoid desktop control
   focus start [MIN]|stop|toggle|extend MIN|status
   bar toggle                   show/hide waybar
   menu power|wallpaper|binds|clipboard
-  record toggle|stop|status    OBS picker, pause/resume, stop and save
+  record toggle|pause|stop|status    OBS picker, pause/resume, stop and save
   shot region|screen|window    screenshot → ~/Pictures/Screenshots + clipboard
   volume up|down|mute          brightness up|down
   lock · reload · doctor · backups · version
@@ -172,6 +172,8 @@ def cmd_bar(args: list[str]) -> None:
     try:
         if sub == "music":
             nv.stream_music()
+        elif sub == "record":
+            stream_recording()
         elif sub == "focus":
             nv.stream_focus()
         elif sub == "gpu":
@@ -181,7 +183,7 @@ def cmd_bar(args: list[str]) -> None:
         elif sub == "toggle":
             nv.pkill("waybar", "USR1")
         else:
-            die("usage: nvctl bar music|focus|gpu|night|toggle")
+            die("usage: nvctl bar music|record|focus|gpu|night|toggle")
     except (BrokenPipeError, KeyboardInterrupt):
         os._exit(0)  # waybar went away
 
@@ -462,7 +464,23 @@ local obs = obslua
 local dir = os.getenv("NULLVOID_REC_DIR") .. "/"
 local source, item, phase, since, ready = nil, nil, "idle", 0, nil
 
+-- Persist only transitions. Linux OBS and Python both use CLOCK_MONOTONIC.
+local elapsed, started = 0, nil
 local function state(next)
+    local now = obs.os_gettime_ns()
+    if started then elapsed = elapsed + now - started end
+    started = next == "recording" and now or nil
+    if next == "idle" or next == "selecting" then elapsed = 0 end
+    if next == "recording" or next == "paused" then
+        local timer = io.open(dir.."timer.tmp", "w")
+        if timer then
+            timer:write(string.format("%s %.0f %.0f", next, elapsed, started or 0))
+            timer:close()
+            os.rename(dir.."timer.tmp", dir.."timer")
+        end
+    else
+        os.remove(dir.."timer")
+    end
     phase, since = next, os.time()
     local out = io.open(dir.."state.tmp", "w")
     if out then
@@ -563,7 +581,7 @@ local function tick()
             state(now)
             notify(paused and "Paused · Super+R to resume" or "Recording · Super+Ctrl+R to stop")
         end
-        if cmd == "toggle" then
+        if cmd == "toggle" or cmd == "pause" then
             pending_pause = os.time()
             obs.obs_frontend_recording_pause(not paused)
         end
@@ -700,13 +718,48 @@ def recording_alive(root):
         return False
 
 
+def recording_indicator(root):
+    hidden = {"text": "", "class": "idle", "tooltip": ""}
+    try:
+        phase, elapsed, started = (root/"timer").read_text().split()
+        if phase not in ("recording", "paused") or not recording_alive(root):
+            return hidden
+        nanoseconds = int(elapsed)
+        if phase == "recording":
+            nanoseconds += max(0, time.monotonic_ns()-int(started))
+    except (OSError, ValueError):
+        return hidden
+    minutes, seconds = divmod(max(0, nanoseconds)//1_000_000_000, 60)
+    hours, minutes = divmod(minutes, 60)
+    duration = (f"{hours:02d}:" if hours else "") + f"{minutes:02d}:{seconds:02d}"
+    label, action = ("Ⅱ PAUSED", "resume") if phase == "paused" else ("● REC", "pause")
+    return {"text":f"{label}  {duration}", "class":phase,
+            "tooltip":f"OBS · Left-click to {action} · Right-click to stop and save"}
+
+
+def stream_recording():
+    import select
+    root = Path(os.environ["XDG_RUNTIME_DIR"])/"nullvoid-obs"
+    # Exit on a disconnected Waybar pipe even while the indicator is hidden.
+    pipe = select.poll()
+    pipe.register(sys.stdout, select.POLLERR | select.POLLHUP)
+    last = None
+    while True:
+        current = recording_indicator(root)
+        if last != current:
+            nv.emit(current)
+            last = current
+        if pipe.poll(450 if current["class"]=="idle" else 200):
+            return
+
+
 def cmd_record(args):
     import fcntl
     import subprocess
     import tempfile
     command = args[0] if args else "toggle"
-    if command not in ("toggle","stop","status"):
-        die("usage: nvctl record toggle|stop|status")
+    if command not in ("toggle","pause","stop","status"):
+        die("usage: nvctl record toggle|pause|stop|status")
     try:
         root = Path(os.environ["XDG_RUNTIME_DIR"])/"nullvoid-obs"
         if not root.exists() and command=="status":
@@ -723,6 +776,9 @@ def cmd_record(args):
             if command=="status":
                 print(phase)
                 return
+            # A stale Waybar click must never launch OBS or start a new capture.
+            if command=="pause" and phase not in ("recording","paused"):
+                return
             if command=="stop" and not alive:
                 nv.notify("OBS Studio", "No active NullVoid recording.")
                 return
@@ -730,6 +786,7 @@ def cmd_record(args):
             if not alive:
                 if not nv.have("obs"):
                     raise ValueError("Install native OBS Studio with Lua and PipeWire support first.")
+                (root/"timer").unlink(missing_ok=True)
                 state.unlink(missing_ok=True)
                 request.unlink(missing_ok=True)
                 # Expired shortcut sessions contain only disposable OBS configuration.
