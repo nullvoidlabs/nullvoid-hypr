@@ -56,6 +56,7 @@ SECTIONS = [
     ("display", "Display & Input", "video-display-symbolic"),
     ("network", "Network", "network-wired-symbolic"),
     ("bluetooth", "Bluetooth", "bluetooth-active-symbolic"),
+    ("github", "GitHub", "folder-remote-symbolic"),
     ("system", "System", "emblem-system-symbolic"),
 ]
 
@@ -123,8 +124,10 @@ class Window(Adw.ApplicationWindow):
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=140)
         from nvnetwork import Network
+        from nvsync import github_page
         builders = {
             "network": lambda: Network(self),
+            "github": lambda: github_page(self),
             "appearance": self.page_appearance, "glass": self.page_glass, "motion": self.page_motion,
             "wallpaper": self.page_wallpaper, "comfort": self.page_comfort, "bar": self.page_bar,
             "display": self.page_display, "bluetooth": self.page_bluetooth, "system": self.page_system,
@@ -210,7 +213,7 @@ class Window(Adw.ApplicationWindow):
                     "glass":"opacity transparency blur", "motion":"speed animations performance",
                     "bar":"waybar kitty font", "system":"doctor backup restore",
                     "appearance":"colors accent icons theme", "bluetooth":"pair headset",
-                    "wallpaper":"background"}
+                    "github":"git publish push sync repository dotfiles", "wallpaper":"background"}
         title = next(t for k,t,i in SECTIONS if k == row.key)
         return self.find.get_text().strip().casefold() in (title+" "+synonyms.get(row.key,"")).casefold()
 
