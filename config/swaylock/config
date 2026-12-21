@@ -1,0 +1,35 @@
+# NullVoid — stock Swaylock. All artwork is pre-rendered.
+color=151b24
+image=@IMAGE@
+scaling=fill
+font=JetBrainsMono Nerd Font
+font-size=14
+ignore-empty-password
+show-failed-attempts
+indicator-radius=78
+indicator-thickness=5
+indicator-caps-lock
+line-uses-inside
+separator-color=151b24
+inside-color=151b24
+ring-color=a99cf5
+text-color=d4dce8
+key-hl-color=5cd0e6
+bs-hl-color=f07a85
+inside-clear-color=151b24
+ring-clear-color=93a0b4
+text-clear-color=d4dce8
+inside-ver-color=151b24
+ring-ver-color=5cd0e6
+text-ver-color=5cd0e6
+inside-wrong-color=151b24
+ring-wrong-color=f07a85
+text-wrong-color=f07a85
+inside-caps-lock-color=151b24
+ring-caps-lock-color=f0bf82
+text-caps-lock-color=f0bf82
+caps-lock-key-hl-color=5cd0e6
+caps-lock-bs-hl-color=f07a85
+layout-bg-color=151b24
+layout-border-color=a99cf5
+layout-text-color=d4dce8

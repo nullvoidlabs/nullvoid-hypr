@@ -1,0 +1,75 @@
+{
+  "accent": "violet",
+  "animations": "snappy",
+  "bar": {
+    "bluetooth": true,
+    "gpu": true,
+    "music": true,
+    "music_width": 48,
+    "position": "top",
+    "system": true
+  },
+  "blur": {
+    "enabled": true,
+    "strength": "medium"
+  },
+  "border_size": 2,
+  "dim_inactive": false,
+  "focus": {
+    "dnd": true,
+    "hide_bar": false,
+    "minutes": 30
+  },
+  "gaps": {
+    "inner": 5,
+    "outer": 12
+  },
+  "glow": true,
+  "gtk": {
+    "console_bridge": true,
+    "icon_theme": "",
+    "theme": true
+  },
+  "idle": {
+    "lock_minutes": 30,
+    "screen_off_minutes": 60,
+    "suspend_minutes": 0
+  },
+  "input": {
+    "kb_layout": "us",
+    "repeat_delay": 280,
+    "repeat_rate": 40,
+    "sensitivity": 0.0
+  },
+  "monitor": {
+    "hdr_auto": false,
+    "mode": "highrr",
+    "scale": "auto",
+    "vrr": 2
+  },
+  "night_light": {
+    "enabled": false,
+    "temperature": 3000
+  },
+  "opacity": {
+    "active": 1.0,
+    "fullscreen": 1.0,
+    "inactive": 1.0,
+    "terminal": 1.0
+  },
+  "outputs": {},
+  "rounding": 12,
+  "shadow": true,
+  "smart_gaps": false,
+  "terminal": {
+    "font": "JetBrainsMono Nerd Font",
+    "line_height": 108,
+    "padding": 14,
+    "size": 12.5
+  },
+  "wallpaper": {
+    "current": "",
+    "dir": "~/Pictures/Wallpapers",
+    "transition": "grow"
+  }
+}

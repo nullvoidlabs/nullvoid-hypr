@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""nvctl — NullVoid desktop control. Run `nvctl help` for commands."""
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+# Behave like a normal CLI in pipelines (`nvctl keys | head`), and let bar
+# streamers exit quietly when waybar closes the pipe.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+LIB = Path(os.environ.get("HOME", "~")).expanduser() / ".local/share/nullvoid/lib"
+sys.path.insert(0, os.environ.get("NULLVOID_LIB", str(LIB)))
+
+import nvcore as nv  # noqa: E402
+
+HELP = """\
+nvctl — NullVoid desktop control
+
+  settings [PAGE]              open the settings app (appearance, glass, wallpaper, comfort…)
+  get [KEY]                    print settings (or one key)
+  set KEY VALUE [KEY VALUE…]   change settings and apply live
+  keys                         list every settable KEY with its range
+  apply                        regenerate configs from settings.json and reload
+  reset                        restore default settings
+
+  monitor list [--modes]       current vs. available modes per monitor
+  monitor set NAME best|WxH@HZ pin a monitor (e.g. monitor set DP-1 best)
+  monitor reset NAME           back to automatic  (set … --hdr on|off --sdr 250)
+  bt status|on|off|toggle      Bluetooth (also: devices, scan, pair/connect/disconnect/forget MAC)
+  opacity cycle|get|set N      glass level: 100 95 90 85 80 75
+  wallpaper next|prev|random|set PATH|list|current
+  night on|off|toggle|status   night light (hyprsunset)
+  focus start [MIN]|stop|toggle|extend MIN|status
+  bar toggle                   show/hide waybar
+  menu power|wallpaper|binds|clipboard
+  shot region|screen|window    screenshot → ~/Pictures/Screenshots + clipboard
+  volume up|down|mute          brightness up|down
+  lock · reload · doctor · backups · version
+"""
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"nvctl: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def cmd_get(args: list[str]) -> None:
+    s = nv.load()
+    if not args:
+        import json
+        print(json.dumps(s, indent=2, sort_keys=True))
+        return
+    try:
+        print(nv._get(s, args[0]))
+    except (KeyError, TypeError):
+        die(f"unknown key '{args[0]}'")
+
+
+def cmd_set(args: list[str]) -> None:
+    if not args or len(args) % 2:
+        die("usage: nvctl set KEY VALUE [KEY VALUE …]")
+    pairs = list(zip(args[::2], args[1::2]))
+    try:
+        nv.set_values(pairs)
+    except nv.SettingError as e:
+        die(str(e))
+
+
+def cmd_keys(_: list[str]) -> None:
+    for key, (kind, *c) in nv.SPEC.items():
+        if kind == "enum":
+            rng = " | ".join(c[0])
+        elif kind in ("int", "float"):
+            rng = f"{c[0]} … {c[1]}"
+        else:
+            rng = kind
+        print(f"{key:28s} {rng}")
+
+
+def cmd_opacity(args: list[str]) -> None:
+    sub = args[0] if args else "get"
+    s = nv.load()
+    if sub == "get":
+        print(nv.glass_level(s))
+        return
+    if sub == "cycle":
+        cur = nv.glass_level(s)
+        levels = nv.GLASS_LEVELS
+        level = levels[(levels.index(cur) + 1) % len(levels)]
+    elif sub == "set" and len(args) > 1:
+        try:
+            level = int(args[1].rstrip("%"))
+        except ValueError:
+            die("level must be a number")
+            return
+    else:
+        die("usage: nvctl opacity cycle|get|set N")
+        return
+    try:
+        s = nv.apply_glass(s, level)
+    except nv.SettingError as e:
+        die(str(e))
+    nv.apply(s)
+    nv.notify(f"Glass {level}%", "Solid" if level == 100 else "Terminal background · inactive windows",
+              osd_tag="glass", value=level, timeout_ms=1200)
+
+
+def cmd_wallpaper(args: list[str]) -> None:
+    sub = args[0] if args else "next"
+    try:
+        if sub in ("next", "prev", "random"):
+            w = nv.step_wallpaper(sub)
+            if w is None:
+                s = nv.load()
+                nv.notify("No wallpapers found", f"Add images to {s['wallpaper']['dir']}")
+        elif sub == "set" and len(args) > 1:
+            nv.set_wallpaper(Path(args[1]))
+        elif sub == "list":
+            for w in nv.list_wallpapers(nv.load()):
+                print(w)
+        elif sub == "current":
+            print(nv.load()["wallpaper"]["current"])
+        else:
+            die("usage: nvctl wallpaper next|prev|random|set PATH|list|current")
+    except nv.SettingError as e:
+        nv.notify("Wallpaper", str(e), urgency="critical")
+        die(str(e))
+
+
+def cmd_night(args: list[str]) -> None:
+    sub = args[0] if args else "toggle"
+    if sub == "status":
+        print("on" if nv.load()["night_light"]["enabled"] else "off")
+    elif sub in ("on", "off", "toggle"):
+        nv.night(sub)
+    else:
+        die("usage: nvctl night on|off|toggle|status")
+
+
+def cmd_focus(args: list[str]) -> None:
+    sub = args[0] if args else "toggle"
+    if sub == "status":
+        st = nv.focus_state()
+        print(nv.fmt_remaining(st["until"] - time.time()) if st else "off")
+    elif sub == "start":
+        mins = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+        st = nv.focus_start(minutes=mins)
+        nv.notify("Focus mode", f"{st['minutes']} min · notifications paused" if st["dnd"] else f"{st['minutes']} min")
+    elif sub == "stop":
+        nv.focus_stop()
+    elif sub == "toggle":
+        if nv.focus_state():
+            nv.focus_stop()
+            nv.notify("Focus mode off", osd_tag="focus", timeout_ms=1200)
+        else:
+            cmd_focus(["start"])
+    elif sub == "extend":
+        mins = int(args[1]) if len(args) > 1 and args[1].isdigit() else 10
+        if nv.focus_extend(mins) is None:
+            cmd_focus(["start", str(mins)])
+    else:
+        die("usage: nvctl focus start [MIN]|stop|toggle|extend MIN|status")
+
+
+def cmd_bar(args: list[str]) -> None:
+    sub = args[0] if args else ""
+    try:
+        if sub == "music":
+            nv.stream_music()
+        elif sub == "focus":
+            nv.stream_focus()
+        elif sub == "gpu":
+            nv.stream_gpu()
+        elif sub == "night":
+            nv.emit(nv.night_status())
+        elif sub == "toggle":
+            nv.pkill("waybar", "USR1")
+        else:
+            die("usage: nvctl bar music|focus|gpu|night|toggle")
+    except (BrokenPipeError, KeyboardInterrupt):
+        os._exit(0)  # waybar went away
+
+
+def cmd_menu(args: list[str]) -> None:
+    sub = args[0] if args else ""
+    if sub == "power":
+        labels = [label for label, _ in nv.POWER_ACTIONS]
+        pick = nv.fuzzel_pick(labels, "power ❯ ", width=24, lines=len(labels))
+        action = dict(nv.POWER_ACTIONS).get(pick or "")
+        if action:
+            nv.power_action(action)
+    elif sub == "wallpaper":
+        s = nv.load()
+        walls = nv.list_wallpapers(s)
+        if not walls:
+            nv.notify("No wallpapers found", f"Add images to {s['wallpaper']['dir']}")
+            return
+        root = nv.expand(s["wallpaper"]["dir"])
+        names = [str(w.relative_to(root)) for w in walls]
+        pick = nv.fuzzel_pick(["🎲  random"] + names, "wallpaper ❯ ", width=56)
+        if pick == "🎲  random":
+            nv.step_wallpaper("random")
+        elif pick in names:
+            nv.set_wallpaper(walls[names.index(pick)])
+    elif sub == "binds":
+        rows = nv.describe_binds(nv.hyprctl_json("binds") or [])
+        if rows:
+            nv.fuzzel_pick(rows, "keys ❯ ", width=80, lines=18)
+    elif sub == "clipboard":
+        if not (nv.have("cliphist") and nv.have("wl-copy")):
+            nv.notify("Clipboard history unavailable", "Install cliphist and wl-clipboard.")
+            return
+        listing = nv.run(["cliphist", "list"]).stdout.splitlines()
+        pick = nv.fuzzel_pick(listing, "clip ❯ ", width=72)
+        if pick:
+            dec = nv.run(["cliphist", "decode"], input=pick + "\n")
+            if dec.returncode == 0:
+                nv.run(["wl-copy"], input=dec.stdout)
+    else:
+        die("usage: nvctl menu power|wallpaper|binds|clipboard")
+
+
+def cmd_shot(args: list[str]) -> None:
+    sub = args[0] if args else "region"
+    if not nv.have("grim"):
+        die("grim is not installed")
+    out_dir = Path(os.environ.get("XDG_PICTURES_DIR", nv.Paths.from_env().home / "Pictures")) / "Screenshots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / time.strftime("%Y-%m-%d_%H-%M-%S.png")
+    argv = ["grim"]
+    if sub == "region":
+        geo = nv.run(["slurp", "-d", "-b", "0e121866", "-c", "5cd0e6ff", "-w", "2"], timeout=600)
+        if geo.returncode != 0 or not geo.stdout.strip():
+            return  # cancelled
+        argv += ["-g", geo.stdout.strip()]
+    elif sub == "window":
+        w = nv.hyprctl_json("activewindow") or {}
+        at, size = w.get("at"), w.get("size")
+        if not (at and size):
+            die("no active window")
+        argv += ["-g", f"{at[0]},{at[1]} {size[0]}x{size[1]}"]
+    elif sub == "screen":
+        mons = nv.hyprctl_json("monitors") or []
+        focused = next((m for m in mons if m.get("focused")), None)
+        if focused:
+            argv += ["-o", focused["name"]]
+    else:
+        die("usage: nvctl shot region|screen|window")
+    argv.append(str(path))
+    r = nv.run(argv, timeout=20)
+    if r.returncode != 0:
+        nv.notify("Screenshot failed", r.stderr.strip()[:200], urgency="critical")
+        return
+    if nv.have("wl-copy"):
+        with open(path, "rb") as fh:
+            import subprocess
+            subprocess.run(["wl-copy", "--type", "image/png"], stdin=fh, check=False)
+    nv.notify("Screenshot saved", f"{path.name} · copied to clipboard", icon=str(path))
+
+
+def _wpctl_volume() -> tuple[int, bool]:
+    out = nv.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).stdout
+    import re
+    m = re.search(r"([\d.]+)", out)
+    return (int(round(float(m.group(1)) * 100)) if m else 0), "MUTED" in out
+
+
+def cmd_volume(args: list[str]) -> None:
+    sub = args[0] if args else ""
+    if sub == "up":
+        nv.run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"])
+    elif sub == "down":
+        nv.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
+    elif sub == "mute":
+        nv.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+    else:
+        die("usage: nvctl volume up|down|mute")
+    vol, muted = _wpctl_volume()
+    nv.notify("Muted" if muted else f"Volume {vol}%", osd_tag="volume", value=0 if muted else vol,
+              icon="audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic", timeout_ms=1200)
+
+
+def cmd_brightness(args: list[str]) -> None:
+    sub = args[0] if args else ""
+    if not nv.have("brightnessctl"):
+        return
+    step = {"up": "5%+", "down": "5%-"}.get(sub)
+    if not step:
+        die("usage: nvctl brightness up|down")
+    r = nv.run(["brightnessctl", "-e4", "-n2", "-m", "set", step])
+    if r.returncode != 0:
+        return  # desktop monitor without a backlight device
+    try:
+        pct = int(r.stdout.strip().split(",")[3].rstrip("%"))
+    except (IndexError, ValueError):
+        pct = 0
+    nv.notify(f"Brightness {pct}%", osd_tag="brightness", value=pct,
+              icon="display-brightness-symbolic", timeout_ms=1200)
+
+
+def cmd_dpms(args: list[str]) -> None:
+    state = args[0] if args else "on"
+    if state not in ("on", "off", "toggle"):
+        die("usage: nvctl dpms on|off|toggle")
+    nv.run(["hyprctl", "dispatch", f'hl.dsp.dpms({{ action = "{state}" }})'])
+
+
+def cmd_run(args: list[str]) -> None:
+    what = args[0] if args else ""
+    home = str(nv.Paths.from_env().home)
+    if what == "files":
+        for fm in ("nautilus", "thunar", "dolphin", "nemo", "pcmanfm-qt", "pcmanfm"):
+            if nv.have(fm):
+                nv.spawn([fm, home])
+                return
+        if nv.have("yazi"):
+            nv.spawn(["kitty", "-e", "yazi", home])
+        else:
+            nv.spawn(["xdg-open", home])
+    elif what == "browser":
+        desk = nv.run(["xdg-settings", "get", "default-web-browser"]).stdout.strip()
+        if desk and nv.have("gtk-launch"):
+            nv.spawn(["gtk-launch", desk.removesuffix(".desktop")])
+            return
+        for b in ("firefox", "librewolf", "brave", "brave-browser", "chromium", "google-chrome-stable"):
+            if nv.have(b):
+                nv.spawn([b])
+                return
+    elif what == "mixer":
+        for m in ("pwvucontrol", "pavucontrol"):
+            if nv.have(m):
+                nv.spawn([m])
+                return
+        nv.notify("No audio mixer", "Install pavucontrol or pwvucontrol.")
+    else:
+        die("usage: nvctl run files|browser|mixer")
+
+
+def cmd_monitor(args: list[str]) -> None:
+    sub = args[0] if args else "list"
+    mons = nv.list_monitors()
+    pinned = nv.load()["outputs"]
+    if sub == "list":
+        if not mons:
+            die("no monitors reported (run this inside a Hyprland session)")
+        for m in mons:
+            w, h, hz = m["current"]
+            flag = "" if hz >= m["best_refresh"] - 0.5 else f"   \033[33m← {round(m['best_refresh'])} Hz available\033[0m"
+            if m["hdr_on"]:
+                hdr = "HDR on"
+            elif m["hdr_capable"]:
+                hdr = "HDR capable"
+            else:
+                hdr = "no HDR" if m["hdr_capable"] is False else ""
+            print(f"{m['name']:10s} {w}x{h} @ {hz:.2f} Hz  scale {m['scale']:g}  {hdr}{flag}")
+            if m["description"]:
+                print(f"           {m['description']}")
+            if m["name"] in pinned:
+                print(f"           pinned by NullVoid: {pinned[m['name']]['mode']}")
+            if "--modes" in args:
+                for res in nv.resolutions(m["modes"]):
+                    rates = ", ".join(nv.refresh_labels(nv.refresh_rates(m["modes"], res)))
+                    print(f"             {res[0]}x{res[1]}: {rates}")
+        return
+    if sub == "set" and len(args) >= 3:
+        name, mode = args[1], args[2]
+        mon = next((m for m in mons if m["name"] == name), None)
+        if mode == "best":
+            if not mon:
+                die(f"monitor {name} not found (see: nvctl monitor list)")
+            res = mon["current"][:2]
+            mode = nv.fmt_mode(*res, nv.refresh_rates(mon["modes"], tuple(res))[0])
+        elif nv.parse_mode(mode) is None:
+            die("mode must be 'best' or like 3440x1440@240")
+        opts = dict(zip(args[3::2], args[4::2]))
+        hdr = None
+        if "--hdr" in opts:
+            if opts["--hdr"] not in ("on", "off"):
+                die("--hdr takes on or off")
+            hdr = opts["--hdr"] == "on"
+        try:
+            out = nv.set_output(name, mode,
+                                scale=opts.get("--scale"),
+                                position=opts.get("--position"),
+                                transform=int(opts["--transform"]) if "--transform" in opts else None,
+                                hdr=hdr,
+                                sdr_white=int(opts["--sdr"]) if "--sdr" in opts else None)
+        except (nv.SettingError, ValueError) as e:
+            die(str(e))
+            return
+        print(f"{name}: {out['mode']} (scale {out['scale']}, position {out['position']}, "
+              f"HDR {'on' if out['hdr'] else 'off'})")
+        return
+    if sub == "reset" and len(args) >= 2:
+        print("reset" if nv.clear_output(args[1]) else f"{args[1]} was not pinned")
+        return
+    die("usage: nvctl monitor list [--modes] | set NAME best|WxH@HZ [--scale S] [--position XxY] [--transform N]"
+        " [--hdr on|off] [--sdr NITS 80-400] | reset NAME")
+
+
+def cmd_bt(args: list[str]) -> None:
+    sub = args[0] if args else "status"
+    st = nv.bt_status()
+    if sub == "status":
+        if not st["available"]:
+            die(st["reason"])
+        print(f"{st['name']}: {'on' if st['powered'] else 'off'}" + (" (blocked by rfkill)" if st["blocked"] else ""))
+        for d in nv.bt_devices():
+            if d["paired"]:
+                bat = f"  {d['battery']}%" if d["battery"] is not None else ""
+                print(f"  {'●' if d['connected'] else '○'} {d['name']}  {d['mac']}{bat}")
+        return
+    if not st["available"]:
+        nv.notify("Bluetooth unavailable", st["reason"])
+        die(st["reason"])
+    if sub in ("on", "off", "toggle"):
+        want = (not st["powered"]) if sub == "toggle" else sub == "on"
+        ok = nv.bt_power(want)
+        nv.notify(f"Bluetooth {'on' if want else 'off'}" if ok else "Bluetooth: could not change power",
+                  osd_tag="bluetooth", timeout_ms=1500)
+        return
+    if sub == "devices":
+        for d in nv.bt_devices():
+            state = "connected" if d["connected"] else "paired" if d["paired"] else "nearby"
+            print(f"{d['mac']}  {state:9s}  {d['name']}")
+        return
+    if sub == "scan":
+        secs = int(args[1]) if len(args) > 1 and args[1].isdigit() else 8
+        for d in nv.bt_scan(secs):
+            if not d["paired"]:
+                print(f"{d['mac']}  {d['name']}")
+        return
+    actions = {"connect": nv.bt_connect, "disconnect": nv.bt_disconnect, "pair": nv.bt_pair}
+    if sub in actions and len(args) > 1:
+        try:
+            ok, msg = actions[sub](args[1])
+        except nv.SettingError as e:
+            die(str(e))
+            return
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if sub == "forget" and len(args) > 1:
+        try:
+            ok = nv.bt_forget(args[1])
+        except nv.SettingError as e:
+            die(str(e))
+            return
+        print("removed" if ok else "not removed")
+        sys.exit(0 if ok else 1)
+    die("usage: nvctl bt status|on|off|toggle|devices|scan [SEC]|pair MAC|connect MAC|disconnect MAC|forget MAC")
+
+
+def cmd_settings(args: list[str]) -> None:
+    app = nv.Paths.from_env().bin / "nv-settings"
+    if not app.exists():
+        die("nv-settings is not installed")
+    nv.spawn([str(app)] + (["--page", args[0]] if args else []))
+
+
+def cmd_doctor(_: list[str]) -> None:
+    marks = {"ok": "\033[32m✓\033[0m", "warn": "\033[33m!\033[0m", "fail": "\033[31m✗\033[0m"}
+    rows = nv.doctor()
+    for status, item, detail in rows:
+        print(f" {marks[status]} {item:34s} {detail}")
+    sys.exit(1 if any(r[0] == "fail" for r in rows) else 0)
+
+
+def main(argv: list[str]) -> None:
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        print(HELP, end="")
+        return
+    cmd, args = argv[0], argv[1:]
+    table = {
+        "get": cmd_get, "set": cmd_set, "keys": cmd_keys,
+        "apply": lambda a: nv.apply(), "reset": lambda a: nv.apply(nv.reset_settings()),
+        "opacity": cmd_opacity, "wallpaper": cmd_wallpaper, "night": cmd_night, "focus": cmd_focus,
+        "bar": cmd_bar, "menu": cmd_menu, "shot": cmd_shot, "volume": cmd_volume,
+        "brightness": cmd_brightness, "monitor": cmd_monitor, "bt": cmd_bt, "dpms": cmd_dpms, "run": cmd_run, "settings": cmd_settings,
+        "lock": lambda a: nv.lock(), "reload": lambda a: nv.reload_desktop(),
+        "session-start": lambda a: print("started:", ", ".join(nv.session_start()) or "nothing"),
+        "doctor": cmd_doctor, "version": lambda a: print(nv.VERSION),
+        "backups": lambda a: [print(p) for p in nv.list_backups()],
+    }
+    fn = table.get(cmd)
+    if fn is None:
+        die(f"unknown command '{cmd}' (try: nvctl help)")
+        return
+    fn(args)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

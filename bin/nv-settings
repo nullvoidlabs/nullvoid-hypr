@@ -1,0 +1,1232 @@
+#!/usr/bin/env python3
+"""NullVoid Settings — GTK4/libadwaita front end for nvcore. Changes apply live."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import os
+import queue
+import re
+import sys
+import threading
+from pathlib import Path
+
+LIB = Path(os.environ.get("HOME", "~")).expanduser() / ".local/share/nullvoid/lib"
+sys.path.insert(0, os.environ.get("NULLVOID_LIB", str(LIB)))
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+
+import nvcore as nv  # noqa: E402
+
+HAS_ALERT = hasattr(Adw, "AlertDialog")
+MAC_DASHED = re.compile(r"(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}")  # unnamed devices show their address
+REVERT_SECONDS = int(os.environ.get("NULLVOID_REVERT_SECONDS", "15"))
+
+
+def esc(text: str) -> str:
+    """Adw row titles/subtitles are Pango markup."""
+    return GLib.markup_escape_text(str(text))
+
+CSS = """
+.nv-swatch { min-width: 30px; min-height: 30px; padding: 0; border-radius: 999px;
+             border: 2px solid transparent; }
+.nv-swatch:checked { border-color: @window_fg_color; }
+.nv-thumb { border-radius: 10px; }
+.nv-thumb-frame { padding: 3px; border-radius: 13px; border: 2px solid transparent; }
+.nv-thumb-frame.current { border-color: @accent_bg_color; }
+.nv-preset { min-height: 38px; font-weight: 600; font-feature-settings: "tnum"; }
+.nv-preset:checked { background: @accent_bg_color; color: @accent_fg_color; }
+.nv-sidebar row { padding: 8px 10px; border-radius: 8px; margin: 1px 6px; }
+.nv-mono { font-family: monospace; }
+.nv-ok { color: #8fd694; } .nv-warn { color: #e8c77d; } .nv-fail { color: #f07a85; }
+"""
+
+SECTIONS = [
+    ("appearance", "Appearance", "preferences-desktop-appearance-symbolic"),
+    ("glass", "Opacity & Blur", "weather-fog-symbolic"),
+    ("motion", "Motion", "media-playback-start-symbolic"),
+    ("wallpaper", "Wallpaper", "image-x-generic-symbolic"),
+    ("comfort", "Comfort & Focus", "weather-clear-night-symbolic"),
+    ("bar", "Bar & Terminal", "utilities-terminal-symbolic"),
+    ("display", "Display & Input", "video-display-symbolic"),
+    ("network", "Network", "network-wired-symbolic"),
+    ("bluetooth", "Bluetooth", "bluetooth-active-symbolic"),
+    ("system", "System", "emblem-system-symbolic"),
+]
+
+
+class Applier:
+    """Serializes setting writes on a worker thread so the UI never blocks on
+    hyprctl/waybar reloads. Rapid slider drags are coalesced."""
+
+    def __init__(self, on_error):
+        self.q: queue.Queue = queue.Queue()
+        self.on_error = on_error
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def submit(self, fn, *args):
+        self.q.put((fn, args))
+
+    def _loop(self):
+        while True:
+            fn, args = self.q.get()
+            # Coalesce: if more set_values calls are queued, merge them.
+            if fn is nv.set_values:
+                pairs = dict(args[0])
+                while True:
+                    try:
+                        nfn, nargs = self.q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nfn is nv.set_values:
+                        pairs.update(dict(nargs[0]))
+                    else:
+                        self._call(nv.set_values, (list(pairs.items()),))
+                        pairs = {}
+                        fn, args = nfn, nargs
+                        break
+                if pairs:
+                    self._call(nv.set_values, (list(pairs.items()),))
+                    continue
+            self._call(fn, args)
+
+    def _call(self, fn, args):
+        try:
+            fn(*args)
+        except Exception as e:  # surfaced as a toast, never crashes the app
+            GLib.idle_add(self.on_error, str(e))
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="NullVoid Settings")
+        self.set_default_size(1000, 720)
+        self.set_size_request(760, 520)
+        self.s = nv.load()
+        self.loading = False
+        self.applier = Applier(self.toast)
+        self.widgets: dict[str, Gtk.Widget] = {}
+        self.thumb_frames: dict[str, Gtk.Widget] = {}
+        self._apply_css()
+
+        self.toasts = Adw.ToastOverlay()
+        split = Adw.NavigationSplitView()
+        split.set_min_sidebar_width(210)
+        split.set_max_sidebar_width(250)
+        self.toasts.set_child(split)
+        self.set_content(self.toasts)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=140)
+        from nvnetwork import Network
+        builders = {
+            "network": lambda: Network(self),
+            "appearance": self.page_appearance, "glass": self.page_glass, "motion": self.page_motion,
+            "wallpaper": self.page_wallpaper, "comfort": self.page_comfort, "bar": self.page_bar,
+            "display": self.page_display, "bluetooth": self.page_bluetooth, "system": self.page_system,
+        }
+        for key, title, _icon in SECTIONS:
+            self.stack.add_titled(builders[key](), key, title)
+
+        # Sidebar
+        listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        listbox.add_css_class("navigation-sidebar")
+        listbox.add_css_class("nv-sidebar")
+        for key, title, icon in SECTIONS:
+            row = Gtk.ListBoxRow()
+            row.key = key
+            box = Gtk.Box(spacing=12)
+            box.append(Gtk.Image.new_from_icon_name(icon))
+            box.append(Gtk.Label(label=title, xalign=0))
+            row.set_child(box)
+            listbox.append(row)
+        listbox.connect("row-selected", self._on_section)
+        side_view = Adw.ToolbarView()
+        side_header = Adw.HeaderBar()
+        side_header.set_title_widget(Adw.WindowTitle(title="NullVoid", subtitle=f"v{nv.VERSION}"))
+        side_view.add_top_bar(side_header)
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroller.set_child(listbox)
+        self.find = Gtk.SearchEntry(placeholder_text="Find a section", margin_start=10,
+                                    margin_end=10, margin_top=6, margin_bottom=6)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        column.append(self.find)
+        scroller.set_vexpand(True)
+        column.append(scroller)
+        side_view.set_content(column)
+        listbox.set_filter_func(self.matches)
+        listbox.set_placeholder(Gtk.Label(label="No matching sections"))
+        self.find.connect("search-changed", lambda *_: listbox.invalidate_filter())
+        self.find.connect("activate", self.open_match)
+        self.find.connect("stop-search", lambda *_: self.find.set_text(""))
+        search = Gio.SimpleAction.new("find", None)
+        search.connect("activate", lambda *_: self.find.grab_focus())
+        self.add_action(search)
+        app.set_accels_for_action("win.find", ["<Control>f"])
+        split.set_sidebar(Adw.NavigationPage(title="NullVoid", child=side_view))
+
+        content_view = Adw.ToolbarView()
+        self.content_title = Adw.WindowTitle(title="Appearance")
+        header = Adw.HeaderBar()
+        header.set_title_widget(self.content_title)
+        content_view.add_top_bar(header)
+        content_view.set_content(self.stack)
+        split.set_content(Adw.NavigationPage(title="Settings", child=content_view))
+
+        self.sidebar = listbox
+        self.open_section(app.start_page)
+
+    def open_section(self, key):
+        self.find.set_text("")
+        self.sidebar.invalidate_filter()
+        index = next((i for i, item in enumerate(SECTIONS) if item[0] == key), 0)
+        self.sidebar.select_row(self.sidebar.get_row_at_index(index))
+
+    def periodic(self, page, seconds, callback):
+        # Tie timers to the visible page, including when the window closes.
+        timer = None
+        def start(*_):
+            nonlocal timer
+            if timer is None:
+                callback()
+                timer = GLib.timeout_add_seconds(seconds, callback)
+        def stop(*_):
+            nonlocal timer
+            if timer is not None:
+                GLib.source_remove(timer)
+                timer = None
+        page.connect("map", start)
+        page.connect("unmap", stop)
+
+    # ───────────────────────────────────────────── infrastructure ──
+    def matches(self, row):
+        synonyms = {"network":"wifi wi-fi vpn lan ethernet dns ip bridge internet",
+                    "display":"screen monitor keyboard mouse layout hdr vrr",
+                    "comfort":"idle sleep lock dnd night light",
+                    "glass":"opacity transparency blur", "motion":"speed animations performance",
+                    "bar":"waybar kitty font", "system":"doctor backup restore",
+                    "appearance":"colors accent icons theme", "bluetooth":"pair headset",
+                    "wallpaper":"background"}
+        title = next(t for k,t,i in SECTIONS if k == row.key)
+        return self.find.get_text().strip().casefold() in (title+" "+synonyms.get(row.key,"")).casefold()
+
+    def open_match(self, *_):
+        for i in range(len(SECTIONS)):
+            row = self.sidebar.get_row_at_index(i)
+            if self.matches(row):
+                self.open_section(row.key)
+                row.grab_focus()
+                return
+
+    def _apply_css(self):
+        a, _ = nv.accent(self.s)
+        css = CSS + (f"@define-color accent_bg_color #{a}; @define-color accent_color #{a};"
+                     f"@define-color accent_fg_color #{nv.PALETTE['base']};"
+                     f"@define-color window_bg_color #{nv.PALETTE['base']};"
+                     f"@define-color view_bg_color #{nv.PALETTE['base']};"
+                     f"@define-color sidebar_bg_color #{nv.PALETTE['mantle']};"
+                     f"@define-color headerbar_bg_color #{nv.PALETTE['base']};"
+                     f"@define-color card_bg_color #{nv.PALETTE['surface']};"
+                     f"@define-color dialog_bg_color #{nv.PALETTE['surface']};"
+                     f"@define-color popover_bg_color #{nv.PALETTE['surface']};")
+        for key, (hexv, _, _) in nv.ACCENTS.items():
+            css += f".nv-swatch-{key} {{ background: #{hexv}; }}\n"
+        provider = Gtk.CssProvider()
+        if hasattr(provider, "load_from_string"):
+            provider.load_from_string(css)
+        else:
+            provider.load_from_data(css.encode())
+        display = Gdk.Display.get_default()
+        if getattr(self, "_provider", None):
+            Gtk.StyleContext.remove_provider_for_display(display, self._provider)
+        Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._provider = provider
+
+    def _on_section(self, _lb, row):
+        if row is None:
+            return
+        self.stack.set_visible_child_name(row.key)
+        self.content_title.set_title(dict((k, t) for k, t, _ in SECTIONS)[row.key])
+        if row.key == "system":
+            self.refresh_doctor()
+        if row.key == "wallpaper":
+            self.load_thumbs()
+        if row.key == "display" and not self.mon_rows:
+            self.build_monitor_rows()
+
+    def toast(self, text: str):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
+        return False
+
+    def put(self, key: str, value):
+        """Queue a setting change (ignored while widgets are being populated)."""
+        if self.loading:
+            return
+        nv._set(self.s, key, value)
+        self.applier.submit(nv.set_values, [(key, value)])
+        if key == "accent":
+            self._apply_css()
+
+    def reload_state(self):
+        self.s = nv.load()
+        self.loading = True
+        try:
+            for key, w in self.widgets.items():
+                v = nv._get(self.s, key)
+                if isinstance(w, Adw.SpinRow):
+                    w.set_value(v * 100 if key.startswith("opacity.") else v)
+                elif isinstance(w, Adw.SwitchRow):
+                    w.set_active(bool(v))
+                elif isinstance(w, Adw.ComboRow):
+                    w.set_selected(w.nv_values.index(v) if v in w.nv_values else 0)
+                elif isinstance(w, Adw.EntryRow):
+                    w.set_text(str(v))
+            for level, btn in self.preset_buttons.items():
+                btn.set_active(level == nv.glass_level(self.s))
+            for key, btn in self.swatches.items():
+                btn.set_active(key == self.s["accent"])
+            for key, btn in self.motion_checks.items():
+                btn.set_active(key == self.s["animations"])
+        finally:
+            self.loading = False
+
+    # ───────────────────────────────────────────── row factories ──
+    def spin(self, key, title, lo, hi, step=1, subtitle="", digits=0, percent=False):
+        row = Adw.SpinRow.new_with_range(lo, hi, step)
+        row.set_title(esc(title))
+        if subtitle:
+            row.set_subtitle(esc(subtitle))
+        row.set_digits(digits)
+        v = nv._get(self.s, key)
+        row.set_value(v * 100 if percent else v)
+
+        def changed(r, _p):
+            val = r.get_value()
+            self.put(key, round(val / 100, 3) if percent else (int(val) if digits == 0 else round(val, digits)))
+        row.connect("notify::value", changed)
+        self.widgets[key] = row
+        return row
+
+    def switch(self, key, title, subtitle=""):
+        row = Adw.SwitchRow(title=esc(title))
+        if subtitle:
+            row.set_subtitle(esc(subtitle))
+        row.set_active(bool(nv._get(self.s, key)))
+        row.connect("notify::active", lambda r, _p: self.put(key, r.get_active()))
+        self.widgets[key] = row
+        return row
+
+    def combo(self, key, title, values, labels, subtitle=""):
+        row = Adw.ComboRow(title=esc(title))
+        if subtitle:
+            row.set_subtitle(esc(subtitle))
+        row.set_model(Gtk.StringList.new(labels))
+        row.nv_values = values
+        v = nv._get(self.s, key)
+        row.set_selected(values.index(v) if v in values else 0)
+        row.connect("notify::selected", lambda r, _p: self.put(key, values[r.get_selected()]))
+        self.widgets[key] = row
+        return row
+
+    def entry(self, key, title):
+        row = Adw.EntryRow(title=esc(title))
+        row.set_text(str(nv._get(self.s, key)))
+        row.set_show_apply_button(True)
+
+        def apply(r):
+            try:
+                value = nv.coerce(key, r.get_text())
+            except nv.SettingError as e:
+                self.toast(str(e))
+                return
+            self.put(key, value)
+        row.connect("apply", apply)
+        self.widgets[key] = row
+        return row
+
+    @staticmethod
+    def group(title, description=""):
+        # Adw titles/descriptions are Pango markup: escape '&', '<' etc.
+        g = Adw.PreferencesGroup(title=GLib.markup_escape_text(title))
+        if description:
+            g.set_description(GLib.markup_escape_text(description))
+        return g
+
+    def button_row(self, title, subtitle, label, cb, style="flat"):
+        row = Adw.ActionRow(title=esc(title))
+        if subtitle:
+            row.set_subtitle(esc(subtitle))
+        btn = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+        if style:
+            btn.add_css_class(style)
+        btn.connect("clicked", lambda *_: cb())
+        row.add_suffix(btn)
+        return row
+
+    # ───────────────────────────────────────────────── pages ──
+    def page_appearance(self):
+        page = Adw.PreferencesPage()
+        g = self.group("Accent", "Window borders, bar highlights, launcher, notifications and lock screen.")
+        row = Adw.ActionRow(title="Color")
+        box = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER)
+        self.swatches: dict[str, Gtk.ToggleButton] = {}
+        first = None
+        for key, (_hex, _b, label) in nv.ACCENTS.items():
+            b = Gtk.ToggleButton(tooltip_text=label)
+            b.add_css_class("nv-swatch")
+            b.add_css_class(f"nv-swatch-{key}")
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.set_active(key == self.s["accent"])
+            b.connect("toggled", lambda btn, k=key: btn.get_active() and self.put("accent", k))
+            self.swatches[key] = b
+            box.append(b)
+        row.add_suffix(box)
+        g.add(row)
+        page.add(g)
+
+        g = self.group("Shape")
+        g.add(self.spin("rounding", "Corner radius", 0, 20))
+        g.add(self.spin("border_size", "Border width", 0, 6))
+        g.add(self.spin("gaps.inner", "Gap between windows", 0, 40))
+        g.add(self.spin("gaps.outer", "Gap to screen edge", 0, 80))
+        g.add(self.switch("smart_gaps", "No gaps for a single window",
+                          "A lone tiled window fills the screen edge to edge."))
+        page.add(g)
+
+        g = self.group("GTK apps", "Files, file pickers and other GTK apps. Restart an open app to see changes.")
+        g.add(self.switch("gtk.theme", "Use NullVoid colors", "Graphite window, darker sidebar, accent selection."))
+        themes = nv.list_icon_themes()
+        cur = self.s["gtk"]["icon_theme"]
+        values = [""] + themes + ([cur] if cur and cur not in themes else [])
+        g.add(self.combo("gtk.icon_theme", "Icon theme", values, ["Keep current"] + values[1:],
+                         subtitle="Papirus-Dark suits the theme"))
+        g.add(self.switch("gtk.console_bridge", "Files › Open in Console uses kitty",
+                          "Also makes anything that launches GNOME Console open kitty instead."))
+        page.add(g)
+
+        g = self.group("Depth")
+        g.add(self.switch("shadow", "Window shadows"))
+        g.add(self.switch("glow", "Focus glow", "Soft accent halo around the focused window."))
+        g.add(self.switch("dim_inactive", "Dim unfocused windows"))
+        page.add(g)
+        return page
+
+    def page_glass(self):
+        page = Adw.PreferencesPage()
+        g = self.group("Glass level", "Sets terminal background and unfocused windows together. "
+                                      "The window you are working in stays solid, so text is never see-through. "
+                                      "Shortcut: Super+Alt+O cycles levels.")
+        box = Gtk.Box(homogeneous=True, hexpand=True, margin_top=4)
+        box.add_css_class("linked")
+        box.add_css_class("nv-presets")
+        self.preset_buttons: dict[int, Gtk.ToggleButton] = {}
+        first = None
+        for level in nv.GLASS_LEVELS:
+            b = Gtk.ToggleButton(label=f"{level}%")
+            b.add_css_class("nv-preset")
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.set_active(level == nv.glass_level(self.s))
+            b.connect("toggled", self._on_preset, level)
+            self.preset_buttons[level] = b
+            box.append(b)
+        g.add(box)
+        page.add(g)
+
+        g = self.group("Fine-tune", "Percent opacity. 100 = solid.")
+        g.add(self.spin("opacity.terminal", "Terminal background", 50, 100, percent=True,
+                        subtitle="Only the background — text stays fully opaque."))
+        g.add(self.spin("opacity.active", "Focused window", 50, 100, percent=True))
+        g.add(self.spin("opacity.inactive", "Unfocused windows", 50, 100, percent=True))
+        g.add(self.spin("opacity.fullscreen", "Fullscreen windows", 50, 100, percent=True))
+        page.add(g)
+
+        g = self.group("Blur", "Dual-Kawase blur behind translucent windows, bar, launcher and notifications.")
+        g.add(self.switch("blur.enabled", "Blur"))
+        g.add(self.combo("blur.strength", "Strength", list(nv.BLUR_STRENGTH),
+                         ["Low", "Medium", "High", "Ultra (GPU-heavy)"]))
+        page.add(g)
+        return page
+
+    def _on_preset(self, btn, level):
+        if self.loading or not btn.get_active():
+            return
+
+        def work():
+            nv.apply(nv.apply_glass(nv.load(), level))
+            GLib.idle_add(self.reload_state)
+        self.applier.submit(work)
+
+    def page_motion(self):
+        page = Adw.PreferencesPage()
+        g = self.group("Desktop presets", "Changes animation timing and blur strength together.")
+        def preset(name, motion, strength):
+            def apply():
+                nv.set_values([("animations", motion), ("blur.strength", strength)])
+                GLib.idle_add(self.reload_state)
+                GLib.idle_add(self.toast, name + " applied")
+            self.applier.submit(apply)
+        g.add(self.button_row("Responsive", "Snappy motion and medium blur · 2 passes",
+                              "Apply", lambda: preset("Responsive", "snappy", "medium")))
+        g.add(self.button_row("Cinematic", "Fluid motion and high blur · 3 passes",
+                              "Apply", lambda: preset("Cinematic", "fluid", "high")))
+        page.add(g)
+        g = self.group("Animation profile", "Tuned for high refresh rate displays.")
+        self.motion_checks: dict[str, Gtk.CheckButton] = {}
+        first = None
+        for key, desc in nv.ANIMATION_PROFILES.items():
+            title, _, sub = desc.partition(" — ")
+            row = Adw.ActionRow(title=esc(title), subtitle=esc(sub))
+            chk = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+            if first is None:
+                first = chk
+            else:
+                chk.set_group(first)
+            chk.set_active(key == self.s["animations"])
+            chk.connect("toggled", lambda c, k=key: c.get_active() and self.put("animations", k))
+            row.add_prefix(chk)
+            row.set_activatable_widget(chk)
+            self.motion_checks[key] = chk
+            g.add(row)
+        page.add(g)
+        return page
+
+    def page_wallpaper(self):
+        page = Adw.PreferencesPage()
+        g = self.group("Source")
+        self.wall_dir_row = Adw.ActionRow(title="Folder", subtitle=esc(self.s["wallpaper"]["dir"]))
+        btn = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+        btn.connect("clicked", self._choose_folder)
+        self.wall_dir_row.add_suffix(btn)
+        g.add(self.wall_dir_row)
+        g.add(self.combo("wallpaper.transition", "Transition", nv.WALL_TRANSITIONS,
+                         ["Grow", "Wipe", "Fade", "Outer", "Wave", "None"],
+                         subtitle="Animated transitions need awww or swww."))
+        actions = Adw.ActionRow(title="Quick change", subtitle="Super+W pick · Super+Shift+W next · Super+Alt+W random")
+        for label, direction in (("Random", "random"), ("Next", "next")):
+            b = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_a, d=direction: self._step_wall(d))
+            actions.add_suffix(b)
+        g.add(actions)
+        page.add(g)
+
+        g = self.group("Library")
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=6,
+                                min_children_per_line=2, row_spacing=10, column_spacing=10,
+                                homogeneous=True)
+        self.flow.set_margin_top(6)
+        self.wall_empty = Gtk.Label(label="", wrap=True, xalign=0)
+        self.wall_empty.add_css_class("dim-label")
+        g.add(self.wall_empty)
+        g.add(self.flow)
+        page.add(g)
+        self._thumbs_loaded_for = None
+        return page
+
+    def _choose_folder(self, *_):
+        dlg = Gtk.FileDialog(title="Wallpaper folder")
+        start = nv.expand(self.s["wallpaper"]["dir"])
+        if start.is_dir():
+            dlg.set_initial_folder(Gio.File.new_for_path(str(start)))
+
+        def done(d, res):
+            try:
+                f = d.select_folder_finish(res)
+            except GLib.Error:
+                return
+            path = f.get_path()
+            home = str(nv.Paths.from_env().home)
+            shown = "~" + path[len(home):] if path.startswith(home) else path
+            self.put("wallpaper.dir", shown)
+            self.wall_dir_row.set_subtitle(esc(shown))
+            self._thumbs_loaded_for = None
+            GLib.timeout_add(300, self.load_thumbs)
+        dlg.select_folder(self, None, done)
+
+    def _step_wall(self, direction):
+        def work():
+            nv.step_wallpaper(direction)
+            GLib.idle_add(self._mark_current)
+        self.applier.submit(work)
+
+    def load_thumbs(self):
+        s = nv.load()
+        key = s["wallpaper"]["dir"]
+        if self._thumbs_loaded_for == key:
+            self._mark_current()
+            return False
+        self._thumbs_loaded_for = key
+        child = self.flow.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.flow.remove(child)
+            child = nxt
+        self.thumb_frames.clear()
+        walls = nv.list_wallpapers(s)
+        if not walls:
+            self.wall_empty.set_label(f"No images in {key}. Add .png/.jpg/.webp files or choose another folder.")
+            self.wall_empty.set_visible(True)
+            return False
+        self.wall_empty.set_visible(False)
+        cache = nv.Paths.from_env().cache / "thumbs"
+        cache.mkdir(parents=True, exist_ok=True)
+        pictures = []
+        for w in walls:
+            pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+            pic.set_size_request(208, 117)
+            pic.add_css_class("nv-thumb")
+            frame = Gtk.Button(child=pic, tooltip_text=w.name)
+            frame.add_css_class("flat")
+            frame.add_css_class("nv-thumb-frame")
+            frame.connect("clicked", lambda *_a, p=w: self._set_wall(p))
+            self.flow.append(frame)
+            self.thumb_frames[str(w)] = frame
+            pictures.append((w, pic))
+        self._mark_current()
+
+        def worker():
+            for w, pic in pictures:
+                try:
+                    st = w.stat()
+                    tag = hashlib.sha1(f"{w}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()
+                    tp = cache / f"{tag}.png"
+                    if not tp.exists():
+                        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(w), 416, 234, True)
+                        pb.savev(str(tp), "png", [], [])
+                    GLib.idle_add(pic.set_filename, str(tp))
+                except Exception:
+                    continue
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _mark_current(self):
+        cur = nv.load()["wallpaper"]["current"]
+        for path, frame in self.thumb_frames.items():
+            if path == cur:
+                frame.add_css_class("current")
+            else:
+                frame.remove_css_class("current")
+        return False
+
+    def _set_wall(self, path):
+        def work():
+            nv.set_wallpaper(path)
+            GLib.idle_add(self._mark_current)
+        self.applier.submit(work)
+
+    def page_comfort(self):
+        page = Adw.PreferencesPage()
+        g = self.group("Night light", "Warmer color temperature for evening sessions (hyprsunset). Shortcut: Super+N.")
+        row = Adw.SwitchRow(title="Night light")
+        row.set_active(self.s["night_light"]["enabled"])
+
+        def toggled(r, _p):
+            if self.loading:
+                return
+            self.applier.submit(nv.night, "on" if r.get_active() else "off")
+        row.connect("notify::active", toggled)
+        g.add(row)
+        g.add(self.spin("night_light.temperature", "Temperature (K)", 2500, 6500, 100,
+                        subtitle="Lower is warmer. 4500 K is gentle; 3500 K for late nights."))
+        page.add(g)
+
+        g = self.group("Focus mode", "Pauses notifications and shows a countdown in the bar. Shortcut: Super+Z.")
+        self.focus_row = Adw.ActionRow(title="Session")
+        self.focus_btn = Gtk.Button(valign=Gtk.Align.CENTER)
+        self.focus_btn.connect("clicked", self._toggle_focus)
+        self.focus_row.add_suffix(self.focus_btn)
+        g.add(self.focus_row)
+        g.add(self.spin("focus.minutes", "Length (minutes)", 5, 240, 5))
+        g.add(self.switch("focus.dnd", "Pause notifications"))
+        g.add(self.switch("focus.hide_bar", "Hide the bar"))
+        page.add(g)
+        self.periodic(page, 1, self._sync_focus)
+
+        g = self.group("Idle", "0 disables a step.")
+        g.add(self.spin("idle.lock_minutes", "Lock after (minutes)", 0, 240))
+        g.add(self.spin("idle.screen_off_minutes", "Screen off after (minutes)", 0, 240))
+        g.add(self.spin("idle.suspend_minutes", "Suspend after (minutes)", 0, 480))
+        page.add(g)
+        return page
+
+    def _toggle_focus(self, *_):
+        if nv.focus_state():
+            nv.focus_stop()
+        else:
+            nv.focus_start()
+        self._sync_focus()
+
+    def _sync_focus(self):
+        import time
+        st = nv.focus_state()
+        if st:
+            self.focus_row.set_subtitle(f"{nv.fmt_remaining(st['until'] - time.time())} remaining")
+            self.focus_btn.set_label("Stop")
+            self.focus_btn.remove_css_class("suggested-action")
+        else:
+            self.focus_row.set_subtitle("Not running")
+            self.focus_btn.set_label("Start")
+            self.focus_btn.add_css_class("suggested-action")
+        return True
+
+    def page_bar(self):
+        page = Adw.PreferencesPage()
+        g = self.group("Bar")
+        g.add(self.combo("bar.position", "Position", ["top", "bottom"], ["Top", "Bottom"]))
+        g.add(self.switch("bar.music", "Now playing", "Shows the current track from any MPRIS player."))
+        g.add(self.spin("bar.music_width", "Now playing width (characters)", 16, 120, 4))
+        g.add(self.switch("bar.system", "CPU and memory"))
+        g.add(self.switch("bar.gpu", "GPU load and temperature", "NVIDIA only."))
+        page.add(g)
+        g = self.group("Terminal (kitty)")
+        g.add(self.entry("terminal.font", "Font family"))
+        g.add(self.spin("terminal.size", "Font size", 7, 32, 0.5, digits=1))
+        g.add(self.spin("terminal.line_height", "Line height (%)", 90, 150, 2,
+                        subtitle="A little extra spacing makes long reading easier."))
+        g.add(self.spin("terminal.padding", "Padding", 0, 48, 2))
+        page.add(g)
+        return page
+
+    def page_display(self):
+        page = Adw.PreferencesPage()
+        self.revert = None
+        self.mon_group = self.group("Monitors", "Pick exactly what each monitor runs. "
+                                    "If the screen goes black, it reverts on its own after 15 seconds.")
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Re-detect monitors")
+        refresh.add_css_class("flat")
+        refresh.connect("clicked", lambda *_: self.build_monitor_rows())
+        self.mon_group.set_header_suffix(refresh)
+        self.mon_rows: list[Gtk.Widget] = []
+        page.add(self.mon_group)
+
+        g = self.group("Other monitors", "Used for any monitor not set above, e.g. a projector you plug in later.")
+        g.add(self.combo("monitor.mode", "Pick automatically", ["highrr", "highres", "preferred"],
+                         ["Highest refresh rate", "Highest resolution", "Monitor's default"]))
+        g.add(self.entry("monitor.scale", "Scale (auto or e.g. 1.25)"))
+        page.add(g)
+        g = self.group("Refresh & HDR")
+        g.add(self.combo("monitor.vrr", "VRR / G-Sync", [0, 1, 2, 3],
+                         ["Off", "Always", "Fullscreen only", "Fullscreen games & video"],
+                         subtitle="Fullscreen only avoids desktop flicker on some panels."))
+        g.add(self.switch("monitor.hdr_auto", "Auto HDR for fullscreen games & video",
+                          "Switches an HDR-capable monitor into HDR only while HDR content is fullscreen."))
+        page.add(g)
+        g = self.group("Keyboard & mouse")
+        g.add(self.entry("input.kb_layout", "Keyboard layout (xkb, e.g. us or us,de)"))
+        g.add(self.spin("input.repeat_rate", "Key repeat rate (per second)", 10, 100))
+        g.add(self.spin("input.repeat_delay", "Key repeat delay (ms)", 150, 800, 10))
+        g.add(self.spin("input.sensitivity", "Pointer sensitivity", -1, 1, 0.05, digits=2,
+                        subtitle="Flat acceleration; 0 = 1:1."))
+        page.add(g)
+        return page
+
+    # ── per-monitor rows ──
+    def build_monitor_rows(self):
+        for r in self.mon_rows:
+            self.mon_group.remove(r)
+        self.mon_rows = []
+        mons = nv.list_monitors()
+        pinned = nv.load()["outputs"]
+        if not mons:
+            row = Adw.ActionRow(title="No monitors reported",
+                                subtitle="Open NullVoid Settings from inside a Hyprland session to configure displays.")
+            self.mon_group.add(row)
+            self.mon_rows.append(row)
+            return
+        for i, mon in enumerate(mons):
+            row = Adw.ExpanderRow()
+            row.set_expanded(i == 0)
+            self._fill_monitor_row(row, mon, pinned.get(mon["name"]))
+            self.mon_group.add(row)
+            self.mon_rows.append(row)
+
+    @staticmethod
+    def _status(mon) -> str:
+        w, h, hz = mon["current"]
+        text = f"Running {w} × {h} @ {round(hz)} Hz" + ("  ·  HDR" if mon.get("hdr_on") else "")
+        if hz < mon["best_refresh"] - 0.5:
+            text += f"  ·  ⚠ {round(mon['best_refresh'])} Hz available"
+        return text
+
+    def _fill_monitor_row(self, row, mon, pin):
+        name = mon["name"]
+        title = name + (f"  ·  {mon['description']}" if mon["description"] else "")
+        row.set_title(esc(title))
+        row.set_subtitle(esc(self._status(mon) + ("  ·  pinned" if pin else "")))
+        modes = mon["modes"]
+        want = nv.parse_mode(pin["mode"]) if pin else mon["current"]
+        res_list = nv.resolutions(modes)
+        cur_res = (want[0], want[1]) if (want[0], want[1]) in res_list else res_list[0]
+
+        res_row = Adw.ComboRow(title="Resolution")
+        res_row.set_model(Gtk.StringList.new([f"{w} × {h}" for w, h in res_list]))
+        res_row.set_selected(res_list.index(cur_res))
+        rate_row = Adw.ComboRow(title="Refresh rate")
+        scale_vals = list(nv.SCALES)
+        cur_scale = pin["scale"] if pin else round(mon["scale"], 4)
+        if cur_scale not in scale_vals:
+            scale_vals.append(cur_scale)
+        scale_row = Adw.ComboRow(title="Scale")
+        scale_row.set_model(Gtk.StringList.new(["Auto" if v == "auto" else f"{int(round(v * 100))} %" for v in scale_vals]))
+        scale_row.set_selected(scale_vals.index(cur_scale))
+        rot_row = Adw.ComboRow(title="Rotation")
+        rot_row.set_model(Gtk.StringList.new([label for _v, label in nv.TRANSFORMS]))
+        cur_tr = pin["transform"] if pin else mon["transform"]
+        rot_row.set_selected(cur_tr if cur_tr < 4 else 0)
+
+        hdr_row = Adw.SwitchRow(title="HDR")
+        cap = mon.get("hdr_capable")
+        hdr_row.set_subtitle(esc({True: "Supported by this monitor",
+                                  False: "This monitor doesn't report HDR support",
+                                  None: "Support unknown on this Hyprland version"}[cap]))
+        hdr_row.set_active(bool(pin["hdr"]) if pin else bool(mon.get("hdr_on")))
+        sdr_row = Adw.SpinRow.new_with_range(nv.SDR_WHITE_MIN, nv.SDR_WHITE_MAX, 10)
+        sdr_row.set_title("SDR white level (nits)")
+        sdr_row.set_subtitle("Brightness of normal apps in HDR. 203 is the standard; 250–300 matches most SDR modes")
+        sdr_row.set_digits(0)
+        sdr_row.set_value(pin["sdr_white"] if pin else (mon.get("sdr_white", 203) if mon.get("sdr_white", 0) > 80 else 203))
+        sdr_row.set_sensitive(hdr_row.get_active())
+
+        ctl = {"modes": modes, "res": res_list, "rates": [], "scales": scale_vals, "res_row": res_row,
+               "rate_row": rate_row, "scale_row": scale_row, "rot_row": rot_row,
+               "hdr_row": hdr_row, "sdr_row": sdr_row}
+        self._fill_rates(ctl, cur_res, want[2])
+        row.nv_ctl = ctl
+        row.nv_name = name
+
+        def changed(_r, _p, which):
+            if self.loading:
+                return
+            if which == "res":
+                self._fill_rates(ctl, ctl["res"][res_row.get_selected()], None)
+            self._apply_monitor(row)
+        res_row.connect("notify::selected", changed, "res")
+        rate_row.connect("notify::selected", changed, "rate")
+        scale_row.connect("notify::selected", changed, "scale")
+        rot_row.connect("notify::selected", changed, "rot")
+
+        def hdr_changed(_r, _p):
+            sdr_row.set_sensitive(hdr_row.get_active())
+            changed(_r, _p, "hdr")
+        hdr_row.connect("notify::active", hdr_changed)
+        sdr_row.connect("notify::value", changed, "sdr")
+        for r in (res_row, rate_row, scale_row, rot_row, hdr_row, sdr_row):
+            row.add_row(r)
+        if pin:
+            auto = Adw.ActionRow(title="Use automatic", subtitle="Forget this choice and follow “Other monitors” below")
+            b = Gtk.Button(label="Reset", valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_: self.applier.submit(self._reset_monitor, name))
+            auto.add_suffix(b)
+            row.add_row(auto)
+
+    def _fill_rates(self, ctl, res, prefer_hz):
+        """Refresh dropdown = rates this monitor offers at `res`, highest first."""
+        rates = nv.refresh_rates(ctl["modes"], res)
+        ctl["rates"] = rates
+        was = self.loading
+        self.loading = True
+        try:
+            ctl["rate_row"].set_model(Gtk.StringList.new(nv.refresh_labels(rates)))
+            if prefer_hz is None:
+                idx = 0
+            else:
+                idx = min(range(len(rates)), key=lambda i: abs(rates[i] - prefer_hz))
+            ctl["rate_row"].set_selected(idx)
+        finally:
+            self.loading = was
+
+    def _apply_monitor(self, row):
+        ctl, name = row.nv_ctl, row.nv_name
+        res = ctl["res"][ctl["res_row"].get_selected()]
+        hz = ctl["rates"][ctl["rate_row"].get_selected()]
+        scale = ctl["scales"][ctl["scale_row"].get_selected()]
+        transform = nv.TRANSFORMS[ctl["rot_row"].get_selected()][0]
+        hdr = ctl["hdr_row"].get_active()
+        sdr = int(ctl["sdr_row"].get_value())
+        previous = copy.deepcopy(nv.load()["outputs"].get(name))
+        mode = nv.fmt_mode(res[0], res[1], hz)
+
+        def work():
+            nv.set_output(name, mode, scale=scale, transform=transform, hdr=hdr, sdr_white=sdr)
+            GLib.idle_add(self._start_revert, name, previous)
+        self.applier.submit(work)
+
+    def _reset_monitor(self, name):
+        nv.clear_output(name)
+        GLib.idle_add(self.build_monitor_rows)
+
+    # ── keep / revert countdown ──
+    def _start_revert(self, name, previous):
+        if self.revert and self.revert["name"] == name:
+            self.revert["left"] = REVERT_SECONDS          # keep the ORIGINAL previous state
+            self._revert_body()
+            return False
+        if self.revert:
+            self._close_revert()                          # another monitor: treat as kept
+        d = (Adw.AlertDialog(heading="Keep these display settings?") if HAS_ALERT
+             else Adw.MessageDialog(transient_for=self, heading="Keep these display settings?"))
+        d.add_response("revert", "Revert")
+        d.add_response("keep", "Keep")
+        d.set_response_appearance("keep", Adw.ResponseAppearance.SUGGESTED)
+        d.set_default_response("keep")
+        d.set_close_response("revert")
+        d.connect("response", self._on_revert_response)
+        self.revert = {"name": name, "previous": previous, "dialog": d, "left": REVERT_SECONDS}
+        self._revert_body()
+        self.revert["timer"] = GLib.timeout_add_seconds(1, self._revert_tick)
+        if HAS_ALERT:
+            d.present(self)
+        else:
+            d.present()
+        return False
+
+    def _revert_body(self):
+        r = self.revert
+        r["dialog"].set_body(f"{r['name']} changed. Reverting in {r['left']} s unless you keep it.")
+
+    def _revert_tick(self):
+        if not self.revert:
+            return False
+        self.revert["left"] -= 1
+        if self.revert["left"] <= 0:
+            self._do_revert()
+            return False
+        self._revert_body()
+        return True
+
+    def _on_revert_response(self, _d, response):
+        if not self.revert:
+            return
+        if response == "keep":
+            self._close_revert()
+            GLib.idle_add(self.build_monitor_rows)
+        else:
+            self._do_revert()
+
+    def _do_revert(self):
+        r = self.revert
+        self._close_revert()
+
+        def work():
+            nv.restore_output(r["name"], r["previous"])
+            GLib.idle_add(self.build_monitor_rows)
+            GLib.idle_add(self.toast, f"{r['name']}: previous display settings restored")
+        self.applier.submit(work)
+
+    def _close_revert(self):
+        r, self.revert = self.revert, None
+        if not r:
+            return
+        if r.get("timer"):
+            GLib.source_remove(r["timer"])
+        d = r["dialog"]
+        if hasattr(d, "force_close"):
+            d.force_close()
+        else:
+            d.close()
+
+    # ───────────────────────────────────────────── bluetooth ──
+    BT_ICONS = {"audio-headset": "audio-headset-symbolic", "audio-headphones": "audio-headphones-symbolic",
+                "audio-card": "audio-speakers-symbolic", "input-mouse": "input-mouse-symbolic",
+                "input-keyboard": "input-keyboard-symbolic", "input-gaming": "input-gaming-symbolic",
+                "phone": "phone-symbolic", "computer": "computer-symbolic"}
+
+    def page_bluetooth(self):
+        page = Adw.PreferencesPage()
+        self.bt_busy = False
+        self.bt_scanning = False
+        g = self.group("Bluetooth")
+        self.bt_power_row = Adw.SwitchRow(title="Bluetooth")
+        self.bt_power_row.connect("notify::active", self._bt_power_toggled)
+        g.add(self.bt_power_row)
+        page.add(g)
+
+        self.bt_paired_group = self.group("My devices")
+        self.bt_paired_rows: list[Gtk.Widget] = []
+        page.add(self.bt_paired_group)
+
+        self.bt_nearby_group = self.group("Other devices", "Put the device in pairing mode, then Scan.")
+        self.bt_scan_btn = Gtk.Button(label="Scan", valign=Gtk.Align.CENTER)
+        self.bt_scan_btn.connect("clicked", self._bt_scan)
+        box = Gtk.Box(spacing=8)
+        self.bt_spinner = Gtk.Spinner()
+        box.append(self.bt_spinner)
+        box.append(self.bt_scan_btn)
+        self.bt_nearby_group.set_header_suffix(box)
+        self.bt_nearby_rows: list[Gtk.Widget] = []
+        page.add(self.bt_nearby_group)
+
+        g = self.group("Advanced", "For devices that need a PIN or special pairing steps.")
+        g.add(self.button_row("Full Bluetooth manager",
+                              "Blueman if installed, otherwise bluetoothctl in a terminal", "Open",
+                              self._bt_advanced))
+        page.add(g)
+        self._bt_loading = False
+        self.periodic(page, 4, self._bt_autorefresh)
+        return page
+
+    def _bt_autorefresh(self):
+        if not self.bt_busy and not self.bt_scanning:
+            self.refresh_bt()
+        return True
+
+    def _bt_run(self, fn, *args, done_msg=None):
+        """Run a (possibly slow) Bluetooth action off the UI thread, then refresh."""
+        if self.bt_busy:
+            self.toast("Bluetooth is busy, try again in a moment")
+            return
+        self.bt_busy = True
+        self.bt_spinner.start()
+
+        def work():
+            try:
+                res = fn(*args)
+            except Exception as e:  # surfaced as toast
+                res = (False, str(e))
+            GLib.idle_add(self._bt_done, res, done_msg)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _bt_done(self, res, done_msg):
+        self.bt_busy = False
+        self.bt_spinner.stop()
+        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], str):
+            self.toast(res[1])
+        elif done_msg:
+            self.toast(done_msg)
+        self.refresh_bt()
+        return False
+
+    def refresh_bt(self):
+        def work():
+            st = nv.bt_status()
+            devs = nv.bt_devices() if st.get("available") and st.get("powered") else []
+            GLib.idle_add(self._fill_bt, st, devs)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fill_bt(self, st, devs):
+        self._bt_loading = True
+        try:
+            avail = st.get("available")
+            self.bt_power_row.set_sensitive(bool(avail))
+            self.bt_power_row.set_active(bool(avail and st.get("powered")))
+            if not avail:
+                self.bt_power_row.set_subtitle(esc(st.get("reason", "")))
+            elif st.get("blocked"):
+                self.bt_power_row.set_subtitle("Blocked by rfkill (airplane mode). Turning on unblocks it.")
+            else:
+                self.bt_power_row.set_subtitle(esc(st.get("name", "")))
+        finally:
+            self._bt_loading = False
+        for rows, group in ((self.bt_paired_rows, self.bt_paired_group), (self.bt_nearby_rows, self.bt_nearby_group)):
+            for r in rows:
+                group.remove(r)
+            rows.clear()
+        on = bool(avail and st.get("powered"))
+        self.bt_scan_btn.set_sensitive(on and not self.bt_scanning)
+        paired = [d for d in devs if d["paired"]]
+        nearby = [d for d in devs if not d["paired"]]
+        if not paired:
+            r = Adw.ActionRow(title="No paired devices" if on else "Bluetooth is off")
+            self.bt_paired_group.add(r)
+            self.bt_paired_rows.append(r)
+        for d in paired:
+            r = Adw.ActionRow(title=esc(d["name"]))
+            sub = "Connected" if d["connected"] else "Not connected"
+            if d["battery"] is not None:
+                sub += f"  ·  {d['battery']}% battery"
+            r.set_subtitle(sub)
+            r.add_prefix(Gtk.Image.new_from_icon_name(self.BT_ICONS.get(d["icon"], "bluetooth-active-symbolic")))
+            act = Gtk.Button(label="Disconnect" if d["connected"] else "Connect", valign=Gtk.Align.CENTER)
+            if not d["connected"]:
+                act.add_css_class("suggested-action")
+            act.connect("clicked", lambda *_a, dev=d: self._bt_run(
+                nv.bt_disconnect if dev["connected"] else nv.bt_connect, dev["mac"]))
+            forget = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Forget device")
+            forget.add_css_class("flat")
+            forget.connect("clicked", lambda *_a, dev=d: self._confirm(
+                f"Forget {dev['name']}?", "You'll need to pair it again to use it.", "Forget",
+                lambda: self._bt_run(nv.bt_forget, dev["mac"], done_msg=f"Forgot {dev['name']}")))
+            r.add_suffix(act)
+            r.add_suffix(forget)
+            self.bt_paired_group.add(r)
+            self.bt_paired_rows.append(r)
+        named = [d for d in nearby if d["name"] and d["name"] != d["mac"] and not MAC_DASHED.fullmatch(d["name"])]
+        if on and not named:
+            r = Adw.ActionRow(title="Scanning…" if self.bt_scanning else "Nothing found yet")
+            self.bt_nearby_group.add(r)
+            self.bt_nearby_rows.append(r)
+        for d in named:
+            r = Adw.ActionRow(title=esc(d["name"]), subtitle=d["mac"])
+            r.add_prefix(Gtk.Image.new_from_icon_name(self.BT_ICONS.get(d["icon"], "bluetooth-active-symbolic")))
+            b = Gtk.Button(label="Pair", valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_a, dev=d: self._bt_run(nv.bt_pair, dev["mac"]))
+            r.add_suffix(b)
+            self.bt_nearby_group.add(r)
+            self.bt_nearby_rows.append(r)
+        return False
+
+    def _bt_power_toggled(self, row, _p):
+        if self._bt_loading:
+            return
+        self._bt_run(nv.bt_power, row.get_active())
+
+    def _bt_scan(self, *_):
+        if self.bt_scanning:
+            return
+        self.bt_scanning = True
+        self.bt_scan_btn.set_sensitive(False)
+        self.bt_spinner.start()
+
+        def work():
+            devs = nv.bt_scan(10)
+            GLib.idle_add(self._bt_scan_done, devs)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _bt_scan_done(self, _devs):
+        self.bt_scanning = False
+        self.bt_spinner.stop()
+        self.refresh_bt()
+        return False
+
+    def _bt_advanced(self):
+        if nv.have("blueman-manager"):
+            nv.spawn(["blueman-manager"])
+        else:
+            nv.spawn(["kitty", "--class", "nv-float-term", "-e", "bluetoothctl"])
+
+    def page_system(self):
+        page = Adw.PreferencesPage()
+        g = self.group("Health", "Checks run against your live session.")
+        self.doctor_group = g
+        self.doctor_rows: list[Gtk.Widget] = []
+        page.add(g)
+
+        g = self.group("Configuration")
+        home = nv.Paths.from_env().config
+        g.add(self.button_row("Config folder", str(home / "hypr"), "Open",
+                              lambda: nv.spawn(["xdg-open", str(home / "hypr")])))
+        g.add(self.button_row("Personal overrides", "~/.config/hypr/user.lua — never overwritten", "Edit",
+                              lambda: nv.spawn(["xdg-open", str(home / "hypr/user.lua")])))
+        g.add(self.button_row("Reload desktop", "Regenerate configs, restart the bar", "Reload",
+                              lambda: self.applier.submit(nv.reload_desktop)))
+        g.add(self.button_row("Reset to defaults", "Keeps your wallpaper", "Reset", self._confirm_reset,
+                              style="destructive-action"))
+        page.add(g)
+
+        g = self.group("Backups", "Snapshots of your previous configs, taken before every install.")
+        backups = nv.list_backups()
+        if not backups:
+            g.add(Adw.ActionRow(title="No backups found"))
+        for b in backups[:8]:
+            g.add(self.button_row(b.name, str(b), "Restore…", lambda p=b: self._confirm_restore(p)))
+        page.add(g)
+        return page
+
+    def refresh_doctor(self):
+        for r in self.doctor_rows:
+            self.doctor_group.remove(r)
+        self.doctor_rows = []
+
+        def work():
+            rows = nv.doctor()
+            GLib.idle_add(self._fill_doctor, rows)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fill_doctor(self, rows):
+        icons = {"ok": ("emblem-ok-symbolic", "nv-ok"), "warn": ("dialog-warning-symbolic", "nv-warn"),
+                 "fail": ("dialog-error-symbolic", "nv-fail")}
+        # Show problems first, then a compact count of what's fine.
+        bad = [r for r in rows if r[0] != "ok"]
+        good = [r for r in rows if r[0] == "ok"]
+        for status, item, detail in bad + good[:4]:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(item), subtitle=GLib.markup_escape_text(detail))
+            icon, cls = icons[status]
+            img = Gtk.Image.new_from_icon_name(icon)
+            img.add_css_class(cls)
+            row.add_prefix(img)
+            self.doctor_group.add(row)
+            self.doctor_rows.append(row)
+        if len(good) > 4:
+            row = Adw.ActionRow(title=f"{len(good) - 4} more checks passed")
+            self.doctor_group.add(row)
+            self.doctor_rows.append(row)
+        return False
+
+    def _confirm(self, heading, body, label, cb):
+        if HAS_ALERT:
+            d = Adw.AlertDialog(heading=heading, body=body)
+            d.add_response("cancel", "Cancel")
+            d.add_response("ok", label)
+            d.set_response_appearance("ok", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.connect("response", lambda _d, r: r == "ok" and cb())
+            d.present(self)
+        else:
+            d = Adw.MessageDialog(transient_for=self, heading=heading, body=body)
+            d.add_response("cancel", "Cancel")
+            d.add_response("ok", label)
+            d.set_response_appearance("ok", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.connect("response", lambda _d, r: r == "ok" and cb())
+            d.present()
+
+    def _confirm_reset(self):
+        def do():
+            def work():
+                nv.apply(nv.reset_settings())
+                GLib.idle_add(self.reload_state)
+                GLib.idle_add(self._apply_css)
+            self.applier.submit(work)
+        self._confirm("Reset all settings?", "Every NullVoid setting returns to its default. Your wallpaper stays.",
+                      "Reset", do)
+
+    def _confirm_restore(self, backup: Path):
+        script = nv.Paths.from_env().share / "restore.sh"
+
+        def do():
+            nv.spawn(["kitty", "--hold", "-e", str(script), str(backup)])
+        self._confirm("Restore this backup?",
+                      f"Your current configs are replaced by the snapshot from {backup.name}. "
+                      "A terminal shows each step. Log out and back in afterwards.",
+                      "Restore", do)
+
+
+class App(Adw.Application):
+    def __init__(self, start_page: str = "appearance"):
+        super().__init__(application_id=nv.APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.start_page = start_page
+
+    def do_command_line(self, command):
+        args = command.get_arguments()[1:]
+        if "--page" in args:
+            page = args[args.index("--page") + 1:][:1]
+            if not page or page[0] not in {item[0] for item in SECTIONS}:
+                return 2
+            self.start_page = page[0]
+            if self.props.active_window:
+                self.props.active_window.open_section(self.start_page)
+        self.activate()
+        return 0
+
+    def do_activate(self):
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    page = "appearance"
+    args = sys.argv[1:]
+    if "--page" in args and args.index("--page") + 1 < len(args):
+        page = args[args.index("--page") + 1]
+        if page not in {k for k, _t, _i in SECTIONS}:
+            print(f"nv-settings: unknown page '{page}' (choose: {', '.join(k for k, _t, _i in SECTIONS)})", file=sys.stderr)
+            sys.exit(2)
+    sys.exit(App(page).run(sys.argv))

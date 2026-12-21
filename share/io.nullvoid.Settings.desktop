@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=NullVoid Settings
+Comment=Appearance, opacity, wallpaper and comfort settings for the NullVoid Hyprland desktop
+Exec=@BIN@/nv-settings
+Icon=preferences-desktop-appearance
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+Keywords=hyprland;theme;wallpaper;opacity;blur;
+StartupNotify=true

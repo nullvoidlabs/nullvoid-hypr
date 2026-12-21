@@ -1,0 +1,10 @@
+[
+  {"name": "DP-1", "description": "Dell Inc. AW3425DW (DP-1)", "width": 3440, "height": 1440, "refreshRate": 59.97300,
+   "x": 0, "y": 0, "scale": 1.00, "transform": 0, "disabled": false,
+   "availableModes": ["3440x1440@239.99Hz", "3440x1440@143.97Hz", "3440x1440@119.98Hz", "3440x1440@99.98Hz",
+                      "3440x1440@59.97Hz", "2560x1440@239.97Hz", "2560x1440@59.95Hz", "1920x1080@239.96Hz",
+                      "1920x1080@60.00Hz", "1920x1080@59.94Hz"]},
+  {"name": "DP-2", "description": "Acer NXG253R", "width": 1920, "height": 1080, "refreshRate": 143.98,
+   "x": 3440, "y": -240, "scale": 1.00, "transform": 1, "disabled": false,
+   "availableModes": ["1920x1080@360.00Hz", "1920x1080@240.00Hz", "1920x1080@143.98Hz", "1920x1080@60.00Hz"]}
+]

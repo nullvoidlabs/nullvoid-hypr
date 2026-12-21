@@ -1,0 +1,1739 @@
+#!/usr/bin/python3
+"""NullVoid: on-demand GTK4 controls and direct Markdown capture."""
+import concurrent.futures as futures
+from contextlib import contextmanager
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+# These short-lived windows don't need to initialize a separate GPU renderer.
+os.environ["GSK_RENDERER"] = "cairo"
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+HOME = Path.home()
+sys.path.insert(0, str(HOME / ".local/share/nullvoid/lib"))
+import nvcore as nv
+
+VAULT = Path(os.environ.get("NULLVOID_VAULT") or HOME / "notes/knowledge-vault").expanduser()
+STATE = nv.Paths.from_env().state / "capture-folder"
+CTL = str(HOME / ".local/bin/nvctl")
+POOL = futures.ThreadPoolExecutor(max_workers=3)
+WRITES = futures.ThreadPoolExecutor(max_workers=1)
+CENTER = Gtk.Align.CENTER
+V = Gtk.Orientation.VERTICAL
+SINK = "@DEFAULT_AUDIO_SINK@"
+SOURCE = "@DEFAULT_AUDIO_SOURCE@"
+
+
+def folders(vault):
+    if not (vault / ".obsidian").is_dir():
+        raise ValueError("Vault unavailable. Check " + str(vault))
+    result = ["."]
+    for base, dirs, _ in os.walk(vault):
+        dirs[:] = sorted((d for d in dirs if not d.startswith(".") and not (Path(base)/d).is_symlink()
+                          and not (Path(base)/d/".obsidian").is_dir()), key=str.casefold)
+        result.extend(str((Path(base)/d).relative_to(vault)) for d in dirs)
+    return result
+
+
+def remembered(options, state):
+    try:
+        last = state.read_text().strip()
+        if last in options:
+            return last
+    except (OSError, UnicodeError):
+        pass
+    return "_inbox" if "_inbox" in options else "."
+
+
+def save_note(vault, folder, title, body):
+    """Publish only complete files, even if a matching title already exists."""
+    if not body.strip():
+        raise ValueError("Write a note first.")
+    if folder not in folders(vault):
+        raise ValueError("That folder is no longer available. Choose another folder.")
+    dest = (vault / folder).resolve(strict=True)
+    if not dest.is_relative_to(vault.resolve(strict=True)):
+        raise ValueError("Please choose a folder inside the vault.")
+    title = title.strip()
+    stem = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f]', " ", title)
+    stem = " ".join(stem.split()).removesuffix(".md")[:56].strip(". ")
+    stem = stem or dt.datetime.now().strftime("Quick note %Y-%m-%d %H%M%S")
+    text = ("# " + title + "\n\n" if title else "") + body.rstrip("\n") + "\n"
+    fd, tmp = tempfile.mkstemp(dir=dest, prefix=".capture-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for num in range(1, 10001):
+            path = dest / (stem + (f" ({num})" if num > 1 else "") + ".md")
+            try:
+                os.link(tmp, path)
+                return path
+            except FileExistsError:
+                continue
+        raise ValueError("Too many matching filenames. Please use a different title.")
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def call(*argv):
+    proc = subprocess.run(argv, text=True, capture_output=True, timeout=7,
+                          env={**os.environ, "LC_ALL":"C.UTF-8"})
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip()[:120] or "Could not run " + argv[0])
+    return proc.stdout.strip()
+
+
+def audio_state():
+    defaults = json.loads(call("pactl", "-f", "json", "info"))
+    data = {}
+    for k in ("sink","source"):
+        rows = json.loads(call("pactl","-f","json","list",k+"s"))
+        choices = [d for d in rows if not d["name"].endswith(".monitor")]
+        device = next((d for d in choices if d["name"] == defaults["default_"+k+"_name"]), None)
+        data[k] = (choices,device)
+    return data
+
+
+def connection():
+    lines = call("nmcli","-t","-f","DEVICE,TYPE,STATE","device","status").splitlines()
+    active = [line.split(":") for line in lines if line.endswith(":connected")]
+    priority = {"bridge":0,"wifi":1,"ethernet":2}
+    if not active:
+        return "Disconnected"
+    name, kind, _ = min(active, key=lambda d:priority.get(d[1],3))
+    return {"ethernet":"Wired","bridge":"Bridge","wifi":"Wi-Fi"}.get(kind,kind.title())+" · "+name
+
+
+CSS = """
+window.nv { background: #0e1218; color:#d4dce8; font-family: 'JetBrainsMono Nerd Font', monospace; font-size: 13px; }
+.nv popover.links contents { box-shadow:none; background:#171e29; border:1px solid #344158; border-radius:13px; }
+.nv .links button.chosen { background:alpha(@accent_color,0.18); color:@accent_color; }
+.nv .title { font-size: 19px; font-weight: 700; letter-spacing: -0.6px; }
+.nv .small { color: #98a8be; font-size: 12px; }
+.nv .eyebrow { color: @accent_color; font-size: 11px; font-weight: bold; letter-spacing: 1.6px; }
+.nv .card, .nv .tile, .nv .paper { background:#171e29; border:1px solid #263041; border-radius:15px; }
+.nv .tile { padding: 7px 11px; }
+.nv .tile.active { background: alpha(@accent_color,0.135); border-color:alpha(@accent_color,0.38); }
+.nv button { border-radius:10px; font-weight: 500; }
+.nv button.flat { background: transparent; color:#d4dce8; padding:6px; }
+.nv button.flat:hover, .nv menubutton button:hover { background: #2a3446; }
+.nv .tile image, .nv .symbol { color:@accent_color; }
+.nv .active image { color:SECONDARY; }
+.nv .muted image, .nv .warning { color: #f07a85; }
+.nv .primary { background:@accent_color; color:#10141d; padding: 8px 15px; font-weight: 700; }
+.nv .primary:hover { background: SECONDARY; }
+.nv .primary:disabled { background:#30394b; color:#8f9eb6; }
+.nv .value { color:SECONDARY; font-size:12px; font-weight:600; }
+.nv .note-title, .nv .note-title text { font-size:17px; font-weight:700; padding:0; background:transparent; box-shadow:none; }
+.nv textview, .nv textview text { background:transparent; color:#d4dce8; font-size:14px; }
+.nv separator { background:#2a3341; min-height:1px; }
+.nv scale { padding: 9px 5px; }
+.nv scale trough, .nv scale highlight { min-height:6px; border-radius:6px; }
+.nv scale trough { background:#344158; }
+.nv scale highlight { background:@accent_color; }
+.nv scale slider { background:#d4dce8; min-width:16px; min-height:16px; margin:-5px; }
+.nv .device { padding: 1px 6px; }
+.nv .device label { font-size: 12px; }
+.nv .chip { background:#212b3b; padding: 4px 9px; }
+.nv button.mode { background:#171e29; border:1px solid #263041; color:#98a8be; padding:7px; }
+.nv button.mode:hover { background:#243043; }
+.nv button.mode:checked { background:alpha(@accent_color,0.17); border-color:alpha(@accent_color,0.48); color:@accent_color; }
+.nv .chip:hover { background:#343f55; }
+.nv .line { font-weight: 600; }
+.nv .capture { background:alpha(@accent_color,0.12); color:@accent_color; padding:9px 14px; }
+.nv .capture:hover { background:alpha(@accent_color,0.23); }
+"""
+
+
+def style():
+    a,b=nv.accent(nv.load())
+    css = f"@define-color accent_color #{a}; @define-color accent_bg_color #{a}; @define-color accent_fg_color #10141d;\n"
+    provider = Gtk.CssProvider()
+    provider.load_from_string(css + CSS.replace("SECONDARY","#"+b))
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),provider,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION+10)
+
+
+def box(vertical=False, gap=8, pad=0, cls=None):
+    b = Gtk.Box(orientation=V if vertical else Gtk.Orientation.HORIZONTAL, spacing=gap,
+                margin_start=pad,margin_end=pad,margin_top=pad,margin_bottom=pad)
+    if cls:
+        b.add_css_class(cls)
+    return b
+
+
+def label(text, cls="small", expand=False):
+    l=Gtk.Label(label=text,xalign=0,hexpand=expand,ellipsize=Pango.EllipsizeMode.END)
+    l.add_css_class(cls)
+    return l
+
+
+def button(icon, tip, handler, title="", cls="flat"):
+    b=Gtk.Button(tooltip_text=tip, valign=CENTER)
+    line=box(gap=8)
+    if icon:
+        line.append(Gtk.Image.new_from_icon_name(icon+"-symbolic"))
+    if title:
+        line.append(Gtk.Label(label=title))
+    b.set_child(line)
+    b.add_css_class(cls)
+    b.connect("clicked",lambda *_:handler())
+    return b
+
+
+class Popup(Gtk.ApplicationWindow):
+    def __init__(self,app,title,width,height):
+        super().__init__(application=app,title=title,decorated=False)
+        self.add_css_class("nv")
+        self.set_default_size(width,height)
+        self.rootbox=box(True,14,22)
+        self.set_child(self.rootbox)
+        self.head=box()
+        titles=box(True,2)
+        titles.set_hexpand(True)
+        titles.append(label("NULLVOID","eyebrow"))
+        titles.append(label(title,"title"))
+        self.head.append(titles)
+        self.rootbox.append(self.head)
+        self.error=label("","warning")
+        self.error.set_visible(False)
+        self.rootbox.append(self.error)
+        self.connect("close-request",self.ask_close)
+        self.shortcut("Escape",self.close)
+        self.shortcut("<Control>w",self.close)
+        self.closed=False
+
+    def shortcut(self,key,fn):
+        a=Gio.SimpleAction.new("key"+str(len(self.list_actions())),None)
+        a.connect("activate",lambda *_:fn())
+        self.add_action(a)
+        self.get_application().set_accels_for_action("win."+a.get_name(),[key])
+
+    def ask_close(self,*_):
+        self.closed=True
+        return False
+
+    def problem(self,msg):
+        self.error.set_text(str(msg).replace("\n"," "))
+        self.error.set_tooltip_text(str(msg))
+        self.error.set_visible(True)
+
+    def work(self, task, done, writer=False):
+        def result(f):
+            if self.closed:
+                return False
+            try:
+                done(f.result())
+            except Exception as e:
+                self.problem(e)
+            return False
+        (WRITES if writer else POOL).submit(task).add_done_callback(lambda f:GLib.idle_add(result,f))
+
+
+def note_paths(vault):
+    files = []
+    for directory in folders(vault):
+        for path in (vault / directory).iterdir():
+            if (path.suffix.casefold() == ".md" and not path.name.startswith(".")
+                    and not path.is_symlink() and path.is_file()):
+                files.append(path.relative_to(vault))
+    return sorted(files, key=lambda p: (p.stem.casefold(),str(p).casefold()))
+
+
+def matches(notes, query):
+    terms = query.casefold().split()
+    results = [p for p in notes if all(term in str(p).casefold() for term in terms)]
+    if terms:
+        q = " ".join(terms)
+        results.sort(key=lambda p: (p.stem.casefold()!=q,not p.stem.casefold().startswith(q),
+                                    not all(t in p.stem.casefold() for t in terms)))
+    return results
+
+
+def daily_path(vault, today=None):
+    name = (today or dt.date.today()).isoformat() + ".md"
+    target = Path("progress/1-daily") / name
+    if not (vault/target).exists() and (vault/name).is_file():
+        return Path(name)
+    return target
+
+
+def append_note(vault, relative, title, body, daily=False):
+    import fcntl, stat
+    if not body.strip():
+        raise ValueError("Write something to append first.")
+    if not relative or relative.is_absolute() or relative.suffix.casefold() != ".md":
+        raise ValueError("Choose an existing Markdown note.")
+    if daily and relative != daily_path(vault):
+        raise ValueError("Today’s destination changed. Reopen Today to confirm it.")
+    if (relative.name.startswith(".") or str(relative.parent) not in folders(vault)):
+        raise ValueError("Folder unavailable. Please select the note again.")
+    # Walk from the vault descriptor without following symlinks, even if a
+    # previously selected directory was replaced while the editor was open.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(vault, flags)
+    try:
+        for component in relative.parts[:-1]:
+            child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        if daily:
+            flags |= os.O_CREAT
+        try:
+            fd = os.open(relative.name, flags, 0o600, dir_fd=directory)
+        except FileNotFoundError:
+            raise ValueError("That note moved or was deleted. Pick it again.")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Choose a regular Markdown file without linked copies.")
+            tail = os.pread(fd, 8, max(0, info.st_size - 8))
+            nl = "\r\n" if b"\r\n" in tail else "\n"
+            if info.st_size and not tail.endswith(b"\n"):
+                nl = "\r\n" if b"\r\n" in os.pread(fd,1024,0) else "\n"
+            prefix = ""
+            if info.st_size:
+                suffix = tail.replace(b"\r\n", b"\n")
+                prefix = "" if suffix.endswith(b"\n\n") else "\n" if suffix.endswith(b"\n") else "\n\n"
+            elif daily:
+                prefix = "# " + relative.stem + "\n\n"
+            heading = ("## "+title.strip()+"\n\n") if title.strip() else ""
+            text = body.replace("\r\n","\n").rstrip("\n")
+            payload = (prefix + heading + text + "\n").replace("\n", nl).encode()
+            if os.write(fd, payload) != len(payload):
+                raise OSError("Incomplete write. Check the note before retrying.")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+
+
+def convert_html(raw):
+    # stdin only, with no resource fetching, filters or clipboard temp files.
+    # Give unlabelled code blocks fences, especially after a list.
+    raw = re.sub(rb"(<pre\b[^>]*>\s*<code)>", rb'\1 class="language-text">', raw, flags=re.I)
+    p = subprocess.run(["/usr/bin/pandoc", "--sandbox", "--from=html",
+                        "--to=gfm-raw_html", "--wrap=none"],
+                       input=raw, capture_output=True, timeout=5)
+    if p.returncode or not p.stdout.strip():
+        raise ValueError("No convertible HTML")
+    return p.stdout.decode("utf-8").rstrip("\n")
+
+
+# Keep clipboard images in this draft only. A deleted embed must not create a file.
+IMAGE_MIMES = ("image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif")
+MAX_IMAGE = 128 * 1024 * 1024
+
+
+def image_folder(vault):
+    settings = json.loads((vault/".obsidian/app.json").read_text(encoding="utf-8-sig"))
+    value = settings.get("attachmentFolderPath", "/")
+    if not isinstance(value, str):
+        raise ValueError("Check the attachment folder in Obsidian.")
+    if value in ("", "/"):
+        return Path(".")
+    path = Path(value)
+    if (path.is_absolute() or value.startswith(".") or ".." in path.parts or
+            any(c in value for c in "[]|#^\n\r") or str(path) not in folders(vault)):
+        raise ValueError("Choose an existing vault-relative attachment folder in Obsidian.")
+    return path
+
+
+def checked_image(data):
+    from io import BytesIO
+    from PIL import Image
+    if len(data) > MAX_IMAGE:
+        raise ValueError("The pasted image exceeds 128 MiB.")
+    try:
+        with Image.open(BytesIO(data),formats=["PNG","JPEG","GIF","WEBP"]) as image:
+            extension = {"PNG":"png","JPEG":"jpg","GIF":"gif","WEBP":"webp"}[image.format]
+            image.verify()
+    except Exception as exc:
+        raise ValueError("Couldn’t read this image. Try copying the image as PNG.") from exc
+    return extension, data
+
+
+def copied_files(data):
+    from urllib.parse import unquote, urlsplit
+    import stat
+    images = []
+    total = 0
+    for line in data.decode("utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        url = urlsplit(line)
+        if url.scheme != "file" or url.netloc not in ("","localhost"):
+            return []
+        source = Path(unquote(url.path))
+        if not source.is_absolute() or source.suffix.lower() not in (".png",".jpg",".jpeg",".webp",".gif"):
+            return []
+        fd = os.open(source,os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd,"rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Copy a regular image file.")
+            raw = f.read(MAX_IMAGE-total+1)
+        total += len(raw)
+        if total > MAX_IMAGE:
+            raise ValueError("Paste fewer images at once (128 MiB per paste).")
+        images.append(checked_image(raw))
+    return images
+
+
+@contextmanager
+def publish_images(vault, body, staged):
+    # Include resized embeds such as ![[path.png|450]] and repeated references.
+    refs = set(re.findall(r'!\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]',body))
+    pending = [(path, raw) for path,raw in staged.items() if path.as_posix() in refs]
+    if not pending:
+        yield
+        return
+    directory = image_folder(vault)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(vault, flags)
+    created = []
+    try:
+        for part in directory.parts:
+            child = os.open(part,flags,dir_fd=parent)
+            os.close(parent)
+            parent = child
+        for path,raw in pending:
+            if path.parent != directory:
+                raise ValueError("Attachment folder changed. Paste the image again.")
+            name = path.name
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            fd = os.open(name, flags, 0o600, dir_fd=parent)
+            with os.fdopen(fd,"wb") as f:
+                created.append((name,os.fstat(f.fileno()).st_ino))
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+        yield
+    except Exception:
+        for name,inode in created:
+            try:
+                if os.stat(name,dir_fd=parent,follow_symlinks=False).st_ino == inode:
+                    os.unlink(name,dir_fd=parent)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(parent)
+
+
+class MarkdownPaste:
+    """One asynchronous clipboard read, only in response to a paste gesture."""
+    def __init__(self, window, plain=False):
+        self.win = window
+        self.clip = window.editor.get_clipboard()
+        self.plain = plain
+        self.buf = window.buf
+        bounds = self.buf.get_selection_bounds()
+        if not bounds:
+            start = end = self.buf.get_iter_at_mark(self.buf.get_insert())
+        else:
+            start,end = bounds
+        self.start = self.buf.create_mark(None,start,True)
+        self.end = self.buf.create_mark(None,end,True)
+        self.raw = bytearray()
+        self.cancel = Gio.Cancellable()
+
+    def begin(self):
+        self.win.editor.set_editable(False)
+        self.win.savebtn.set_sensitive(False)
+        self.win.error.set_visible(False)
+        offered = self.clip.get_formats()
+        formats = offered.get_mime_types()
+        prefs = [m for kind in (*IMAGE_MIMES,"text/markdown","text/html","text/uri-list") for m in formats
+                 if m.lower().split(";")[0] == kind]
+        if prefs and not self.plain:
+            self.clip.read_async(prefs, GLib.PRIORITY_DEFAULT, self.cancel, self.opened)
+        elif not self.plain and offered.contain_gtype(Gdk.Texture.__gtype__):
+            self.clip.read_texture_async(self.cancel,self.got_texture)
+        else:
+            self.fallback()
+
+    def image_task(self, job):
+        def done(f):
+            if self.win.closed or self.win.pasting is not self:
+                return False
+            try:
+                items = f.result()
+                if not items:
+                    self.fallback()
+                    return False
+                directory = image_folder(VAULT)
+                links=[]
+                for suffix,data in items:
+                    stamp=dt.datetime.now().strftime("%Y%m%d%H%M%S")
+                    path=directory / f"Pasted image {stamp}-{os.urandom(4).hex()}.{suffix}"
+                    self.win.images[path]=data
+                    links.append(f"![[{path.as_posix()}]]")
+                first=self.buf.get_iter_at_mark(self.start)
+                last=self.buf.get_iter_at_mark(self.end)
+                before="" if first.starts_line() else "\n"
+                after="" if last.ends_line() and not last.is_end() else "\n"
+                self.finish(before+"\n".join(links)+after)
+            except Exception as exc:
+                self.finish(None,str(exc))
+            return False
+        POOL.submit(job).add_done_callback(lambda f:GLib.idle_add(done,f))
+
+    def got_texture(self,clip,res):
+        try:
+            texture=clip.read_texture_finish(res)
+            if texture is None:
+                self.fallback()
+                return
+            self.image_task(lambda:[checked_image(texture.save_to_png_bytes().get_data())])
+        except GLib.Error:
+            self.fallback()
+
+    def fallback(self):
+        if not self.win.closed:
+            self.clip.read_text_async(self.cancel,self.got_text)
+
+    def got_text(self,clip,res):
+        try:
+            text = clip.read_text_finish(res)
+        except GLib.Error:
+            text = None
+        self.finish(text)
+
+    def opened(self,clip,res):
+        try:
+            self.stream,self.mime = clip.read_finish(res)
+            self.read()
+        except (GLib.Error, TypeError, AttributeError):
+            self.fallback()
+
+    def read(self):
+        self.stream.read_bytes_async(65536,GLib.PRIORITY_DEFAULT,self.cancel,self.chunk)
+
+    def chunk(self,stream,res):
+        try:
+            block = stream.read_bytes_finish(res).get_data()
+            is_image = self.mime.lower().startswith("image/")
+            limit = MAX_IMAGE if is_image else 4*1024*1024
+            if block and len(self.raw)+len(block) <= limit:
+                self.raw.extend(block)
+                self.read()
+                return
+            stream.close_async(GLib.PRIORITY_DEFAULT,None,None)
+            if block and is_image:
+                self.finish(None,"The pasted image exceeds 128 MiB.")
+            elif block or not self.raw:
+                self.fallback()
+            elif is_image:
+                self.image_task(lambda:[checked_image(bytes(self.raw))])
+            elif self.mime.startswith("text/uri-list"):
+                self.image_task(lambda:copied_files(bytes(self.raw)))
+            elif self.mime.startswith("text/markdown"):
+                self.finish(self.raw.decode("utf-8"))
+            else:
+                def ready(f):
+                    if not self.win.closed:
+                        if f.exception():
+                            self.fallback()
+                        else:
+                            self.finish(f.result())
+                    return False
+                POOL.submit(convert_html,bytes(self.raw)).add_done_callback(lambda f:GLib.idle_add(ready,f))
+        except (GLib.Error, UnicodeError):
+            self.fallback()
+
+    def finish(self,text,error=None):
+        w = self.win
+        if w.closed or w.pasting is not self:
+            return
+        b = self.buf
+        w.pasting = None
+        w.editor.set_editable(True)
+        if text:
+            b.begin_user_action()
+            b.delete(b.get_iter_at_mark(self.start), b.get_iter_at_mark(self.end))
+            b.place_cursor(b.get_iter_at_mark(self.start))
+            b.insert_at_cursor(text.replace("\r\n","\n").replace("\x00",""),-1)
+            b.end_user_action()
+            w.editor.scroll_mark_onscreen(b.get_insert())
+        else:
+            w.problem(error or "No supported image or text on the clipboard.")
+        b.delete_mark(self.start)
+        b.delete_mark(self.end)
+        w.update_ready()
+
+
+class NotePicker(Gtk.MenuButton):
+    def __init__(self, parent):
+        super().__init__(hexpand=True, tooltip_text="Find a note by name or path · Ctrl+L")
+        self.owner = parent
+        self.selected = None
+        self.notes = []
+        self.caption=label("Find an existing note…","line",True)
+        self.caption.set_max_width_chars(40)
+        self.set_child(self.caption)
+        self.set_always_show_arrow(True)
+        self.pop = Gtk.Popover(position=Gtk.PositionType.TOP)
+        self.set_popover(self.pop)
+        layout = box(True,6,6)
+        layout.set_size_request(444,-1)
+        self.search=Gtk.SearchEntry(placeholder_text="Search by note name or folder")
+        self.search.set_search_delay(40)
+        self.search.connect("search-changed",self.render)
+        self.search.connect("activate",self.choose_top)
+        self.search.connect("stop-search",lambda *_:self.popdown())
+        layout.append(self.search)
+        self.list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.list.add_css_class("navigation-sidebar")
+        self.list.connect("row-activated",lambda _,row:self.choose(row.note))
+        self.list.set_placeholder(Gtk.Label(label="No matching notes"))
+        scroll=Gtk.ScrolledWindow(min_content_height=232,hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(self.list)
+        self.scroll=scroll
+        layout.append(scroll)
+        self.pop.set_child(layout)
+        self.pop.connect("show",self.open_search)
+        self.pop.connect("closed",lambda *_: self.owner.folder_selected())
+        nav=Gtk.EventControllerKey.new()
+        nav.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        nav.connect("key-pressed",self.navigate)
+        self.search.add_controller(nav)
+
+    def navigate(self,_,key,code,state):
+        if key == Gdk.KEY_Escape:
+            self.popdown()
+            return True
+        if key not in (Gdk.KEY_Down,Gdk.KEY_Up):
+            return False
+        row=self.list.get_selected_row()
+        i=row.get_index() if row else 0
+        row=self.list.get_row_at_index(max(0,i+(1 if key==Gdk.KEY_Down else -1)))
+        if row:
+            self.list.select_row(row)
+            a=row.get_allocation()
+            self.scroll.get_vadjustment().clamp_page(a.y,a.y+a.height)
+        return True
+
+    def open_search(self,*_):
+        try:
+            self.notes=note_paths(VAULT)
+        except (OSError,ValueError) as e:
+            self.owner.problem(e)
+            self.notes=[]
+        self.search.set_text("")
+        self.render()
+        self.search.grab_focus()
+
+    def render(self,*_):
+        self.list.remove_all()
+        self.query=self.search.get_text()
+        for path in matches(self.notes,self.query):
+            row=Gtk.ListBoxRow()
+            row.note=path
+            col=box(True,1,4)
+            col.append(label(path.stem,"line"))
+            col.append(label(str(path.parent) if path.parent!=Path(".") else "Vault root"))
+            row.set_child(col)
+            row.set_tooltip_text(str(path))
+            self.list.append(row)
+        self.list.select_row(self.list.get_row_at_index(0))
+        self.scroll.get_vadjustment().set_value(0)
+
+    def choose_top(self,*_):
+        if self.query!=self.search.get_text():
+            self.render()
+        row=self.list.get_selected_row()
+        if row:
+            self.choose(row.note)
+
+    def choose(self,path):
+        self.selected=path
+        self.caption.set_text(str(path))
+        self.caption.set_ellipsize(Pango.EllipsizeMode.START)
+        self.set_tooltip_text(str(path))
+        self.popdown()
+        self.owner.error.set_visible(False)
+        self.owner.update_ready()
+
+
+# All offsets refer to the unmodified Markdown, including hidden punctuation.
+# Draw images in reserved line space: GTK's undo never has to serialize widgets.
+IMAGE_BLOCK = re.compile(r'!\[\[([^\]\n|]+)(?:\|(\d+)(?:x\d+)?)?\]\]|!\[[^\]\n]*\]\(([^)\n]+)\)')
+INLINE = re.compile(
+    r'(?<!\\)(?:'
+    r'(?P<code>`[^`\n]+`)|'
+    r'(?P<wiki>(?<!!)\[\[[^\]\n]+\]\])|'
+    r'(?P<link>(?<!!)\[[^\]\n]+\]\([^\)\n]+\))|'
+    r'(?P<both>\*\*\*[^*\n]+\*\*\*)|'
+    r'(?P<bold>\*\*[^*\n]+\*\*|(?<!\w)__[^_\n]+__(?!\w))|'
+    r'(?P<strike>~~[^~\n]+~~)|(?P<mark>==[^=\n]+==)|'
+    r'(?P<italic>(?<!\*)\*(?![\s*])[^*\n]+\*|(?<!\w)_(?!\s)[^_\n]+_(?!\w)))'
+)
+
+
+def local_preview(path, raw):
+    """Decode a bounded display copy only. Never rewrite the user's original."""
+    from io import BytesIO
+    from PIL import Image, ImageOps
+    if not raw:
+        if path.is_absolute() or any(p.startswith(".") for p in path.parts):
+            return None
+        if path.suffix.lower() not in (".png",".jpg",".jpeg",".webp",".gif"):
+            return None
+        source = VAULT/path
+        if len(path.parts)==1 and not source.exists():
+            source = VAULT/image_folder(VAULT)/path
+        if not source.resolve().is_relative_to(VAULT.resolve()) or not source.is_file():
+            return None
+        if source.stat().st_size > MAX_IMAGE:
+            return None
+        raw = source.read_bytes()
+    with Image.open(BytesIO(raw),formats=["PNG","JPEG","GIF","WEBP"]) as im:
+        im.thumbnail((1600,1100))
+        pic = ImageOps.exif_transpose(im).convert("RGBA")
+        return pic.width,pic.height,pic.tobytes()
+
+
+class LinkPicker:
+    """Keep focus and editing in the draft while a nonmodal popup follows the caret."""
+    def __init__(self, editor):
+        self.view=editor
+        self.buf=editor.buf
+        self.active=None
+        self.pending=0
+        self.notes=None
+        self.results=[]
+        self.popup=Gtk.Popover(autohide=False,has_arrow=False,position=Gtk.PositionType.BOTTOM)
+        self.popup.set_parent(editor)
+        self.popup.add_css_class("links")
+        panel=box(True,3,4)
+        panel.set_size_request(390,-1)
+        head=box()
+        head.append(label("LINK TO NOTE","eyebrow",True))
+        self.count=label("")
+        head.append(self.count)
+        panel.append(head)
+        self.rows=[]
+        for n in range(5):
+            row=Gtk.Button(focusable=False,focus_on_click=False)
+            row.add_css_class("flat")
+            line=box()
+            title=label("","line",True)
+            folder=label("")
+            folder.set_max_width_chars(21)
+            folder.set_ellipsize(Pango.EllipsizeMode.START)
+            line.append(title)
+            line.append(folder)
+            row.set_child(line)
+            row.connect("clicked",lambda _,i=n:self.choose(self.first+i))
+            panel.append(row)
+            self.rows.append((row,title,folder))
+        self.help=label("")
+        panel.append(self.help)
+        self.popup.set_child(panel)
+        wheel=Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL | Gtk.EventControllerScrollFlags.DISCRETE)
+        wheel.connect("scroll",lambda _,dx,dy:self.move(1 if dy>0 else -1))
+        self.popup.add_controller(wheel)
+        self.buf.connect("changed",self.schedule)
+        self.buf.connect("notify::cursor-position",self.moved)
+        editor.connect("notify::has-focus",lambda *_:None if editor.has_focus() else self.hide())
+        editor.connect("unrealize",lambda *_:self.popup.unparent() if self.popup.get_parent() else None)
+
+    def hide(self):
+        self.active=None
+        if self.popup.get_visible():
+            self.popup.popdown()
+
+    def schedule(self,*_):
+        if not self.pending:
+            self.pending=GLib.idle_add(self.refresh)
+
+    def moved(self,*_):
+        if self.active and not self.pending and self.buf.props.cursor_position!=self.active[1]:
+            self.hide()
+
+    def context(self):
+        if not self.view.has_focus() or self.buf.get_has_selection() or self.view.owner.closed:
+            return
+        pos=self.buf.props.cursor_position
+        end=self.buf.get_iter_at_offset(pos)
+        start=end.copy()
+        start.set_line_offset(0)
+        line=self.buf.get_text(start,end,True)
+        if "[[" not in line:
+            return
+        m=re.search(r'(?<![!\\\[])\[\[([^\[\]|#\n]*)$',line)
+        if not m or line.startswith(("    ","\t")) or line[:m.start()].count("\x60")%2:
+            return
+        text=self.buf.get_text(self.buf.get_start_iter(),start,True)
+        fence=None
+        for block in re.finditer(r'^ {0,3}(\x60{3,}|~{3,})(.*)$',text,re.M):
+            if not fence:
+                fence=block[1]
+            elif block[1].startswith(fence) and not block[2].strip():
+                fence=None
+        if not fence:
+            return pos-2-len(m[1]),pos,m[1]
+
+    def refresh(self):
+        self.pending=0
+        current=self.context()
+        if not current:
+            self.hide()
+            return False
+        opening=self.active is None
+        self.active=current
+        self.index=self.first=0
+        if opening:
+            self.notes=None
+            self.failed=False
+            def scan():
+                try:
+                    return note_paths(VAULT)
+                except (ValueError,OSError):
+                    return None
+            self.view.owner.work(scan,self.loaded)
+        self.filter()
+        return False
+
+    def loaded(self,notes):
+        self.failed=notes is None
+        self.notes=notes or []
+        if self.active:
+            self.filter()
+
+    def filter(self):
+        self.results=matches(self.notes or [],self.active[2])
+        self.index=self.first=0
+        self.render()
+        rect=self.view.get_iter_location(self.buf.get_iter_at_mark(self.buf.get_insert()))
+        rect.x,rect.y=self.view.buffer_to_window_coords(Gtk.TextWindowType.WIDGET,rect.x,rect.y)
+        rect.width=2
+        rect.height+=25
+        self.popup.set_pointing_to(rect)
+        if not self.popup.get_visible():
+            self.popup.popup()
+        else:
+            self.popup.present()
+
+    def render(self):
+        total=len(self.results)
+        self.count.set_text(f"{self.index+1} / {total}" if total else "")
+        self.help.set_text("↑ ↓  Navigate   ·   Enter  Link   ·   Esc  Close" if total else
+                           "Searching…" if self.notes is None else "Vault unavailable" if self.failed else "No matches · Keep typing or press Esc")
+        for n,(row,title,folder) in enumerate(self.rows):
+            i=self.first+n
+            row.set_visible(i<total)
+            if i<total:
+                path=self.results[i]
+                title.set_text(path.stem)
+                folder.set_text(str(path.parent) if path.parent!=Path(".") else "Vault root")
+                row.set_tooltip_text(str(path))
+                (row.add_css_class if i==self.index else row.remove_css_class)("chosen")
+
+    def move(self,delta):
+        if self.results:
+            self.index=(self.index+delta)%len(self.results)
+            self.first=max(min(self.index,self.first),self.index-len(self.rows)+1)
+            self.render()
+        return True
+
+    def choose(self,i):
+        if self.active is None or self.context()!=self.active or i>=len(self.results):
+            return
+        start,end,_=self.active
+        path=self.results[i]
+        target=path.stem
+        if sum(p.stem.casefold()==target.casefold() for p in self.notes)>1:
+            target=path.with_suffix("").as_posix()
+            if target!=path.stem:
+                target+="|"+path.stem
+        rest=self.buf.get_text(self.buf.get_iter_at_offset(end),self.buf.get_end_iter(),True)
+        end+=2 if rest.startswith("]]") else 1 if rest.startswith("]") else 0
+        self.hide()
+        self.view.replace(start,end,"[["+target+"]]")
+        self.view.grab_focus()
+
+    def key(self,key,state):
+        if state & (Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.ALT_MASK|Gdk.ModifierType.SHIFT_MASK):
+            return False
+        if key not in (Gdk.KEY_Escape,Gdk.KEY_Up,Gdk.KEY_Down,Gdk.KEY_Return,Gdk.KEY_KP_Enter,Gdk.KEY_Tab):
+            return False
+        if self.pending:
+            GLib.source_remove(self.pending)
+            self.refresh()
+        if self.active is None:
+            return False
+        if key==Gdk.KEY_Escape:
+            self.hide()
+            return True
+        if key in (Gdk.KEY_Up,Gdk.KEY_Down):
+            return self.move(1 if key==Gdk.KEY_Down else -1)
+        if key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter,Gdk.KEY_Tab) and self.results:
+            self.choose(self.index)
+            return True
+        return False
+
+
+class LiveEditor(Gtk.TextView):
+    def __init__(self,owner,**kwargs):
+        super().__init__(**kwargs)
+        self.owner=owner
+        self.buf=self.get_buffer()
+        self.source=False
+        self.tags={}
+        self.previews={}
+        self.blocks=[]
+        self.hits=[]
+        self.tasks=[]
+        self.pending=0
+        self.last_cursor=-1
+        self.reveal=[]
+        self.dirty=True
+        self.tag("hidden",invisible=True)
+        self.tag("quiet",foreground="#8290a7")
+        self.tag("bold",weight=750)
+        self.tag("italic",style=Pango.Style.ITALIC)
+        self.tag("strike",strikethrough=True,foreground="#99a5b8")
+        self.tag("mark",background="#594855",foreground="#ffe1a0")
+        self.tag("code",background="#0e141e",foreground="#8bdce7",family="monospace")
+        self.tag("fence",paragraph_background="#10151f",foreground="#b7cce5",left_margin=10)
+        self.tag("quote",foreground="#afbad2",left_margin=16,style=Pango.Style.ITALIC)
+        self.tag("link",foreground="#b7adff",underline=Pango.Underline.SINGLE)
+        self.tag("accent",foreground="#5cd0e6",weight=650)
+        self.tag("ghost",foreground_rgba=Gdk.RGBA(),scale=0.15)
+        self.tag("task",left_margin=25)
+        for depth,scale in enumerate((1.85,1.52,1.32,1.18,1.1,1.03),1):
+            self.tag("h"+str(depth),weight=750,scale=scale,foreground="#edf1ff",
+                     pixels_above_lines=4,pixels_below_lines=6)
+        self.buf.connect("changed",self.changed)
+        self.buf.connect("notify::cursor-position",self.cursor)
+        click=Gtk.GestureClick(button=1)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed",self.clicked)
+        self.add_controller(click)
+        self.set_pixels_inside_wrap(2)
+        self.links=LinkPicker(self)
+
+    def tag(self,name,**options):
+        self.tags[name]=self.buf.create_tag(name,**options)
+
+    def paint(self,name,start,end):
+        if end>start:
+            self.buf.apply_tag(self.tags[name],self.buf.get_iter_at_offset(start),self.buf.get_iter_at_offset(end))
+
+    def changed(self,*_):
+        self.dirty=True
+        self.queue_render()
+
+    def cursor(self,*_):
+        pos=self.buf.props.cursor_position
+        if not self.source and any((a<=pos<b)!=(a<=self.last_cursor<b) for a,b in self.reveal):
+            self.queue_render()
+
+    def queue_render(self):
+        if not self.pending:
+            self.pending=GLib.idle_add(self.render_markdown,priority=GLib.PRIORITY_HIGH_IDLE)
+
+    def set_source(self,value):
+        self.source=value
+        self.changed()
+        self.grab_focus()
+
+    def image(self,path):
+        if path not in self.previews:
+            self.previews[path]=None
+            def receive(f):
+                if self.owner.closed or f.exception() or not f.result():
+                    return False
+                w,h,pixels=f.result()
+                self.previews[path]=Gdk.MemoryTexture.new(w,h,Gdk.MemoryFormat.R8G8B8A8,
+                                                           GLib.Bytes.new(pixels),w*4)
+                self.changed()
+                return False
+            POOL.submit(local_preview,path,self.owner.images.get(path)).add_done_callback(
+                lambda f:GLib.idle_add(receive,f))
+        return self.previews[path]
+
+    def marker(self,a,b):
+        self.reveal.append((a,b))
+        self.paint("quiet" if a<=self.last_cursor<b else "hidden",a,b)
+
+    def inline(self,line,base):
+        for m in INLINE.finditer(line):
+            name=m.lastgroup
+            a,b=base+m.start(),base+m.end()
+            token=m.group()
+            n={"both":3,"bold":2,"strike":2,"mark":2,"wiki":2}.get(name,1)
+            left,right=a+n,b-n
+            if name=="link":
+                right=a+token.index("](")
+            elif name=="wiki" and "|" in token:
+                left=a+token.index("|")+1
+            for key in {"both":["bold","italic"],"wiki":["link"]}.get(name,[name]):
+                self.paint(key,left,right)
+            self.marker(a,left)
+            self.marker(right,b)
+
+    def render_markdown(self):
+        from urllib.parse import unquote
+        self.pending=0
+        if self.owner.closed:
+            return False
+        self.last_cursor=self.buf.props.cursor_position
+        self.blocks=[]
+        self.hits=[]
+        self.tasks=[]
+        self.reveal=[]
+        self.buf.remove_all_tags(*self.buf.get_bounds())
+        if self.source:
+            self.queue_draw()
+            return False
+        text=self.buf.get_text(*self.buf.get_bounds(),True)
+        base=0
+        fence=None
+        for line in text.split("\n"):
+            a,base=base,base+len(line)+1
+            end=base-1
+            delim=re.match(r'^ {0,3}(`{3,}|~{3,})',line)
+            if fence:
+                if delim and delim[1].startswith(fence) and not line[delim.end():].strip():
+                    self.paint("quiet",a,end)
+                    fence=None
+                else:
+                    self.paint("fence",a,end)
+                continue
+            if delim:
+                fence=delim[1]
+                self.paint("quiet",a,end)
+                continue
+            if not line:
+                continue
+            if line.startswith("    ") or line.startswith("\t"):
+                self.paint("fence",a,end)
+                continue
+            match=IMAGE_BLOCK.fullmatch(line.strip())
+            if match:
+                name=match[1] or unquote(match[3].strip("<>"))
+                tex=self.image(Path(name)) if "://" not in name else None
+                if tex:
+                    self.image_line(a,end,tex,match[2])
+                else:
+                    self.paint("quiet",a,end)
+                continue
+            head=re.match(r"^(#{1,6})[ \t]+(?=\S)",line)
+            task=re.match(r"^([-*+] +\[([ xX])\]) +",line)
+            if head:
+                self.paint("h"+str(len(head[1])),a,end)
+                self.marker(a,a+head.end())
+            elif task:
+                checked=task[2].lower()=="x"
+                self.paint("task",a,end)
+                self.paint("hidden",a,a+task.end())
+                if checked:
+                    self.paint("strike",a+task.end(),end)
+                self.tasks.append((a,a+task.start(2),checked))
+            elif line.startswith("> "):
+                self.paint("quote",a,end)
+                self.paint("accent",a,a+1)
+            else:
+                bullet=re.match(r"^\s*(?:[-+*]|\d+\.) +",line)
+                if bullet:
+                    self.paint("accent",a,a+bullet.end())
+            self.inline(line,a)
+        self.queue_draw()
+        if self.dirty:
+            self.dirty=False
+            self.scroll_mark_onscreen(self.buf.get_insert())
+        return False
+
+    def image_line(self,a,b,tex,width):
+        ratio=tex.get_width()/tex.get_height()
+        wide=min(590,tex.get_width(),int(width[:5]) if width else 590)
+        high=max(12,min(108,round(wide/ratio)))
+        key=f"space{high}"
+        if key not in self.tags:
+            self.tag(key,pixels_above_lines=high+5,pixels_below_lines=1)
+        self.paint(key,a,b)
+        self.paint("ghost",a,a+1)
+        self.paint("hidden",a+1,b)
+        self.blocks.append((a,b,tex,wide,high))
+
+    def do_snapshot_layer(self,layer,snapshot):
+        if layer!=Gtk.TextViewLayer.ABOVE_TEXT or not (getattr(self,"blocks",None) or getattr(self,"tasks",None)):
+            return
+        from gi.repository import Graphene
+        if self.pending or self.source:
+            return
+        self.hits=[]
+        visible=self.get_visible_rect()
+        for a,_,checked in self.tasks:
+            rect=self.get_iter_location(self.buf.get_iter_at_offset(a))
+            if rect.y+rect.height<visible.y or rect.y>visible.y+visible.height:
+                continue
+            y=rect.y+(rect.height-14)/2
+            context=snapshot.append_cairo(Graphene.Rect().init(0,y-1,19,17))
+            context.set_line_width(1.5)
+            context.set_source_rgb(*((.39,.82,.89) if checked else (.64,.60,.96)))
+            context.rectangle(2,y+1,12,12)
+            context.stroke()
+            if checked:
+                context.move_to(4,y+6)
+                context.line_to(7,y+10)
+                context.line_to(12,y+4)
+                context.stroke()
+        for a,b,tex,wide,high in self.blocks:
+            y,_=self.get_line_yrange(self.buf.get_iter_at_offset(a))
+            if y+high<visible.y or y>visible.y+visible.height:
+                continue
+            w=max(1,min(wide,visible.width-8,high*tex.get_width()/tex.get_height()))
+            h=max(1,w*tex.get_height()/tex.get_width())
+            x=max(0,(visible.width-w)/2)
+            rect=Graphene.Rect().init(x,y+3,w,h)
+            snapshot.append_texture(tex,rect)
+            self.hits.append((x,y+3,w,h,tex))
+
+    def clicked(self,gesture,count,x,y):
+        if self.source or self.pending:
+            return
+        x,y=self.window_to_buffer_coords(Gtk.TextWindowType.WIDGET,int(x),int(y))
+        for left,top,w,h,texture in self.hits:
+            if left<=x<left+w and top<=y<top+h:
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                self.enlarge(texture)
+                return
+        for a,pos,checked in self.tasks:
+            rect=self.get_iter_location(self.buf.get_iter_at_offset(a))
+            if rect.y<=y<=rect.y+rect.height and 0<=x<=21:
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                self.replace(pos,pos+1," " if checked else "x")
+                return
+
+    def enlarge(self,texture):
+        dialog=Gtk.Window(title="Image preview",transient_for=self.owner,modal=True)
+        dialog.set_default_size(min(1040,texture.get_width()),min(730,texture.get_height()))
+        pic=Gtk.Picture.new_for_paintable(texture)
+        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+        pic.set_can_shrink(True)
+        dialog.set_child(pic)
+        key=Gtk.EventControllerKey.new()
+        key.connect("key-pressed",lambda _,k,*args: (dialog.close() or True) if k==Gdk.KEY_Escape else False)
+        dialog.add_controller(key)
+        close=Gtk.GestureClick()
+        close.connect("pressed",lambda *_:dialog.close())
+        pic.add_controller(close)
+        dialog.present()
+
+    def replace(self,start,end,value):
+        buf=self.buf
+        buf.begin_user_action()
+        buf.delete(buf.get_iter_at_offset(start),buf.get_iter_at_offset(end))
+        buf.insert(buf.get_iter_at_offset(start),value)
+        buf.end_user_action()
+
+    def format_selection(self,mark):
+        buf=self.buf
+        bounds=buf.get_selection_bounds()
+        if bounds:
+            start,end=bounds
+            text=buf.get_text(start,end,True)
+            a,b=start.get_offset(),end.get_offset()
+        else:
+            text=""
+            a=b=buf.props.cursor_position
+        n=len(mark)
+        source=buf.get_text(*buf.get_bounds(),True)
+        if a>=n and source[a-n:a]==mark and source[b:b+n]==mark:
+            self.replace(a-n,b+n,text)
+            a-=n
+        elif text.startswith(mark) and text.endswith(mark) and len(text)>=2*n:
+            text=text[n:-n]
+            self.replace(a,b,text)
+        else:
+            self.replace(a,b,mark+text+mark)
+            a+=n
+        def select():
+            buf.select_range(buf.get_iter_at_offset(a+len(text)),buf.get_iter_at_offset(a))
+            return False
+        GLib.idle_add(select)
+
+    def handle_key(self,key,state):
+        if not self.has_focus() or self.owner.pasting:
+            return False
+        if self.links.key(key,state):
+            return True
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            if key in (Gdk.KEY_c,Gdk.KEY_x) and self.buf.get_has_selection() and not state & Gdk.ModifierType.SHIFT_MASK:
+                start,end=self.buf.get_selection_bounds()
+                self.get_clipboard().set(self.buf.get_text(start,end,True))
+                if key==Gdk.KEY_x:
+                    self.buf.delete_selection(True,True)
+                return True
+            if key in (Gdk.KEY_b,Gdk.KEY_i):
+                self.format_selection("**" if key==Gdk.KEY_b else "*")
+                return True
+        if self.source or self.pending or self.buf.get_has_selection():
+            return False
+        pos=self.buf.props.cursor_position
+        for a,b,_,_,_ in self.blocks:
+            if (key==Gdk.KEY_BackSpace and a<pos<=b+1) or (key==Gdk.KEY_Delete and a<=pos<b):
+                self.replace(a,min(b+1,self.buf.get_char_count()),"")
+                self.buf.place_cursor(self.buf.get_iter_at_offset(a))
+                return True
+        return False
+
+
+class Capture(Popup):
+    def __init__(self,app,mode="new"):
+        super().__init__(app,"Quick capture",680,484)
+        self.saved=False
+        self.dialog=None
+        self.image_count=label("","value")
+        self.image_count.set_visible(False)
+        self.head.append(self.image_count)
+        self.source_button=Gtk.ToggleButton(label="Source",valign=Gtk.Align.CENTER,tooltip_text="Show Markdown source · Ctrl+E")
+        self.source_button.add_css_class("mode")
+        self.source_button.set_focus_on_click(False)
+        self.head.append(self.source_button)
+        self.head.append(label(VAULT.name))
+        self.head.append(button("window-close","Close · Esc",self.close))
+        self.pasting=None
+        self.images={}
+        self.modes={}
+        tabs=box(False,6)
+        for idx,(key,name,icon) in enumerate((("new","New note","document-new"),("append","Append","edit-find"),("today","Today","x-office-calendar")),1):
+            b=Gtk.ToggleButton(label=name,hexpand=True,tooltip_text=f"{name} · Ctrl+{idx}")
+            b.add_css_class("mode")
+            if self.modes:
+                b.set_group(self.modes["new"])
+            b.connect("clicked",lambda _,m=key:self.set_mode(m))
+            self.shortcut("<Control>"+str(idx),lambda m=key:self.set_mode(m))
+            self.modes[key]=b
+            tabs.append(b)
+        tabs.set_homogeneous(True)
+        self.rootbox.append(tabs)
+        paper=box(True,0,cls="paper")
+        inner=box(True,10,16)
+        paper.append(inner)
+        self.title_field=Gtk.Entry(placeholder_text="Title (optional)",has_frame=False)
+        self.title_field.add_css_class("note-title")
+        self.title_field.connect("activate",lambda *_:self.editor.grab_focus())
+        inner.append(self.title_field)
+        inner.append(Gtk.Separator())
+        self.editor=LiveEditor(self,wrap_mode=Gtk.WrapMode.WORD_CHAR,accepts_tab=False,
+                                 pixels_below_lines=4, vexpand=True)
+        self.source_button.connect("toggled",lambda b:self.editor.set_source(b.get_active()))
+        self.shortcut("<Control>e",lambda:self.source_button.set_active(not self.source_button.get_active()))
+        scroll=Gtk.ScrolledWindow(vexpand=True,min_content_height=124)
+        scroll.set_child(self.editor)
+        overlay=Gtk.Overlay()
+        overlay.set_child(scroll)
+        hint=label("Write Markdown, type [[ to link a note, or paste an image…")
+        hint.set_valign(Gtk.Align.START)
+        hint.set_margin_start(2)
+        hint.set_margin_top(1)
+        hint.set_can_target(False)
+        overlay.add_overlay(hint)
+        self.editor.get_buffer().connect("changed",lambda b:hint.set_visible(b.get_char_count()==0))
+        inner.append(overlay)
+        self.rootbox.append(paper)
+        foot=box(gap=10)
+        self.dest_icon=Gtk.Image.new_from_icon_name("folder-symbolic")
+        foot.append(self.dest_icon)
+        self.notes=NotePicker(self)
+        foot.append(self.notes)
+        self.today=label("","line",True)
+        foot.append(self.today)
+        try:
+            self.options=folders(VAULT)
+        except (ValueError,OSError) as exc:
+            self.problem(exc)
+            self.options=[]
+        self.picker=Gtk.DropDown.new_from_strings(["Vault root" if p=="." else p for p in self.options])
+        self.picker.set_enable_search(True)
+        self.picker.set_search_match_mode(Gtk.StringFilterMatchMode.SUBSTRING)
+        self.picker.set_hexpand(True)
+        self.picker.set_tooltip_text("Save folder · Ctrl+L")
+        if self.options:
+            self.picker.set_selected(self.options.index(remembered(self.options,STATE)))
+        foot.append(self.picker)
+        self.savebtn=button("document-save","Save Markdown · Ctrl+Enter",self.save,"Save note","primary")
+        self.savebtn.set_sensitive(False)
+        foot.append(self.savebtn)
+        self.rootbox.append(foot)
+        self.hint=label("Ctrl+2  Search   ·   Ctrl+3  Today   ·   Ctrl+Shift+V  Plain   ·   Ctrl+Enter  Save")
+        self.rootbox.append(self.hint)
+        self.buf=self.editor.get_buffer()
+        self.buf.connect("changed",lambda b:self.update_ready())
+        self.editor.connect("paste-clipboard",self.clipboard_request)
+        keys=Gtk.EventControllerKey.new()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed",self.capture_key)
+        self.add_controller(keys)
+        self.picker.connect("notify::selected",self.folder_selected)
+        self.shortcut("<Control>l",self.pick)
+        self.set_mode(mode,False)
+
+    def folder_selected(self,*_):
+        def focus():
+            if not self.closed:
+                self.editor.grab_focus()
+            return False
+        GLib.idle_add(focus)
+
+    def set_mode(self,mode,open_picker=True):
+        if self.dialog is not None:
+            return
+        if mode != "append":
+            self.notes.popdown()
+        self.mode=mode
+        self.modes[mode].set_active(True)
+        self.error.set_visible(False)
+        self.picker.set_visible(mode=="new")
+        self.notes.set_visible(mode=="append")
+        self.today.set_visible(mode=="today")
+        self.daily=daily_path(VAULT)
+        self.today.set_text(str(self.daily))
+        self.today.set_tooltip_text(str(self.daily))
+        self.dest_icon.set_from_icon_name({"new":"folder-symbolic","append":"edit-find-symbolic","today":"x-office-calendar-symbolic"}[mode])
+        self.title_field.set_placeholder_text("Title (optional)" if mode=="new" else "Section heading (optional)")
+        self.savebtn.get_child().get_last_child().set_text("Save note" if mode=="new" else "Append")
+        self.update_ready()
+        self.editor.grab_focus()
+        if mode=="append" and open_picker:
+            self.notes.popup()
+
+    def update_ready(self):
+        if self.images:
+            text=self.buf.get_text(*self.buf.get_bounds(),True)
+            refs=set(re.findall(r'!\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]',text))
+            count=sum(path.as_posix() in refs for path in self.images)
+            self.image_count.set_text(f"{count} image" + ("s" if count != 1 else ""))
+            self.image_count.set_tooltip_text("Images are written with the note on Ctrl+Enter.")
+            self.image_count.set_visible(bool(count))
+        target = self.mode!="append" or self.notes.selected is not None
+        self.savebtn.set_sensitive(bool(self.options and target and not self.pasting and self.buf.get_char_count()))
+
+    def paste(self,plain=False):
+        if not self.pasting:
+            self.pasting=MarkdownPaste(self,plain)
+            self.pasting.begin()
+
+    def clipboard_request(self,view):
+        view.stop_emission_by_name("paste-clipboard")
+        self.paste()
+
+    def capture_key(self,controller,key,code,state):
+        if self.dialog is None and self.editor.handle_key(key,state):
+            return True
+        if self.dialog is not None or not state & Gdk.ModifierType.CONTROL_MASK:
+            return False
+        if key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter):
+            self.save()
+            return True
+        if key in (Gdk.KEY_v,Gdk.KEY_V) and self.editor.has_focus():
+            self.paste(bool(state & Gdk.ModifierType.SHIFT_MASK))
+            return True
+        return False
+
+    def pick(self):
+        if self.mode=="new":
+            self.picker.grab_focus()
+            self.picker.activate()
+        elif self.mode=="append":
+            self.notes.popup()
+        else:
+            self.set_mode("append")
+
+    def save(self):
+        if self.saved or not self.options or self.pasting or self.dialog:
+            return
+        title=self.title_field.get_text()
+        body=self.buf.get_text(*self.buf.get_bounds(),True)
+        try:
+            with publish_images(VAULT,body,self.images):
+                if self.mode=="new":
+                    folder=self.options[self.picker.get_selected()]
+                    save_note(VAULT,folder,title,body)
+                    try:
+                        STATE.parent.mkdir(parents=True,exist_ok=True)
+                        nv.atomic_write(STATE,folder+"\n")
+                    except OSError:
+                        pass
+                    detail=folder if folder!="." else VAULT.name
+                else:
+                    path=self.daily if self.mode=="today" else self.notes.selected
+                    append_note(VAULT,path,title,body,self.mode=="today")
+                    detail=str(path)
+        except (OSError,ValueError) as exc:
+            self.problem(exc)
+            return
+        self.saved=True
+        nv.spawn(["notify-send","-a","NullVoid","-t","1700","Note saved" if self.mode=="new" else "Note updated",
+                  "Obsidian · "+GLib.markup_escape_text(detail)])
+        self.close()
+
+    def ask_close(self,*_):
+        if self.pasting:
+            self.problem("Finishing paste. Please wait a moment.")
+            return True
+        if self.saved or not (self.buf.get_char_count() or self.title_field.get_text()):
+            return super().ask_close()
+        if self.dialog is None:
+            d=Adw.AlertDialog(heading="Discard this note?",body="This capture hasn’t been saved to Obsidian.")
+            d.add_response("cancel","Keep writing")
+            d.add_response("discard","Discard")
+            d.set_default_response("cancel")
+            d.set_close_response("cancel")
+            d.set_response_appearance("discard",Adw.ResponseAppearance.DESTRUCTIVE)
+            def reply(dialog,response):
+                self.dialog=None
+                if response=="discard":
+                    self.closed=True
+                    self.destroy()
+            d.connect("response",reply)
+            self.dialog=d
+            d.present(self)
+        return True
+
+
+def recent_notifications():
+    import html
+    result=subprocess.run(["makoctl","history","-j"],capture_output=True,timeout=3,check=True)
+    items=json.loads(result.stdout)
+    def plain(s):
+        return html.unescape(re.sub(r"</?(?:i|b|u|a|img)(?:\s[^>]*)?>","",s or "",flags=re.I)).strip()
+    return [(item.get("app_name") or "Notification",plain(item.get("summary")),plain(item.get("body")))
+            for item in items if item.get("app_name")!="nullvoid-osd"]
+
+
+class History(Popup):
+    def __init__(self,app):
+        super().__init__(app,"Notification history",510,540)
+        self.head.append(button("view-refresh","Refresh · Ctrl+R",self.refresh))
+        self.head.append(button("window-close","Close · Esc",self.close))
+        self.shortcut("<Control>r",self.refresh)
+        self.search=Gtk.SearchEntry(placeholder_text="Search apps and messages")
+        self.search.set_search_delay(50)
+        self.rootbox.append(self.search)
+        self.cards=box(True,8)
+        scroll=Gtk.ScrolledWindow(vexpand=True,hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(self.cards)
+        self.rootbox.append(scroll)
+        self.status=label("Loading history…")
+        self.rootbox.append(self.status)
+        self.items=[]
+        self.search.connect("search-changed",self.render)
+        self.search.grab_focus()
+        self.refresh()
+
+    def refresh(self):
+        self.error.set_visible(False)
+        def ready(items):
+            self.items=items
+            self.render()
+        self.work(recent_notifications,ready)
+
+    def render(self,*_):
+        while self.cards.get_first_child():
+            self.cards.remove(self.cards.get_first_child())
+        terms=self.search.get_text().casefold().split()
+        count=0
+        for app,title,body in self.items:
+            if not all(t in " ".join((app,title,body)).casefold() for t in terms):
+                continue
+            card=box(True,4,0,"tile")
+            card.append(label(app,"value"))
+            for text,style in ((title,"line"),(body,"small")):
+                if text:
+                    line=Gtk.Label(label=text,xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR,selectable=True)
+                    line.add_css_class(style)
+                    card.append(line)
+            self.cards.append(card)
+            count+=1
+        self.status.set_text((f"{count} of {len(self.items)} notifications" if self.items else "No recent notifications")
+                             +"   ·   Ctrl+R  Refresh")
+
+
+class Panel(Popup):
+    def __init__(self,app):
+        super().__init__(app,"Control center",506,565)
+        self.head.append(button("view-refresh","Refresh · Ctrl+R",self.refresh))
+        self.head.append(button("preferences-system-notifications","Notification history · Super+Ctrl+N",
+                                lambda:self.launch([str(Path(__file__).resolve()),"history"])))
+        self.head.append(button("emblem-system","All settings",lambda:self.open_page()))
+        self.head.append(button("window-close","Close · Esc",self.close))
+        self.shortcut("<Control>r",self.refresh)
+        self.shortcut("<Control>n",self.capture)
+        self.tiles={}
+        self.audio={}
+        self.generations={}
+        self.pending={}
+        self.updating=False
+        grid=Gtk.Grid(column_homogeneous=True,column_spacing=10,row_spacing=10)
+        self.rootbox.append(grid)
+        entries=[
+            ("network","Network","network-wired",lambda:self.open_page("network"),"Open Network"),
+            ("bluetooth","Bluetooth","bluetooth-active",lambda:self.run_toggle("bluetooth","bt"),"Toggle Bluetooth"),
+            ("night","Night light","weather-clear-night",lambda:self.run_toggle("night","night"),"Toggle night light"),
+            ("focus","Focus","alarm",lambda:self.run_toggle("focus","focus"),"Start or stop focus")]
+        for i,(key,name,icon,handler,tip) in enumerate(entries):
+            tile=box(gap=0,cls="tile")
+            main=button(icon,tip,handler)
+            main.set_hexpand(True)
+            text=box(True,3)
+            text.append(label(name,"line"))
+            sub=label("…")
+            text.append(sub)
+            main.get_child().append(text)
+            tile.append(main)
+            if key=="focus":
+                menu=Gtk.MenuButton(icon_name="pan-down-symbolic",valign=CENTER,tooltip_text="Focus duration")
+                menu.add_css_class("flat")
+                pop=Gtk.Popover()
+                opts=box(True,4,4)
+                for mins in (15,25,45,60):
+                    def start(m=mins):
+                        pop.popdown()
+                        if nv.focus_state():
+                            self.problem("Stop the current focus session before starting another.")
+                        else:
+                            self.run_toggle("focus","focus","start",str(m))
+                    opts.append(button("alarm","Start focus",start,f"{mins} min"))
+                opts.append(button("preferences-system","Focus settings",lambda:self.open_page("comfort"),"Settings"))
+                pop.set_child(opts)
+                menu.set_popover(pop)
+                tile.append(menu)
+            else:
+                page="comfort" if key=="night" else key
+                tile.append(button("go-next","Open "+name+" settings",lambda k=page:self.open_page(k)))
+            self.tiles[key]=(tile,main,sub)
+            grid.attach(tile,i%2,i//2,1,1)
+        card=box(True,0,cls="card")
+        self.rootbox.append(card)
+        for kind,name,target,icon in (("sink","Output",SINK,"audio-volume-high"),
+                                      ("source","Microphone",SOURCE,"audio-input-microphone")):
+            if kind=="source":
+                card.append(Gtk.Separator())
+            group=box(True,1,12)
+            line=box()
+            line.append(label(name,"line"))
+            device=Gtk.MenuButton(label="Loading…",halign=Gtk.Align.END,hexpand=True,has_frame=False)
+            device.add_css_class("device")
+            device.set_sensitive(False)
+            line.append(device)
+            group.append(line)
+            line=box()
+            mute=button(icon,"Toggle "+name.lower()+" mute",lambda k=kind:self.change_audio(k,"mute"))
+            line.append(mute)
+            scale=Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,0,100,1)
+            scale.set_draw_value(False)
+            scale.set_hexpand(True)
+            scale.connect("value-changed",self.slide,kind)
+            line.append(scale)
+            pct=label("—","value")
+            pct.set_width_chars(5)
+            pct.set_xalign(1)
+            line.append(pct)
+            group.append(line)
+            card.append(group)
+            self.audio[kind]=(device,mute,scale,pct,target,icon,group)
+            group.set_sensitive(False)
+        line=box(gap=8)
+        line.append(button("audio-card","Audio mixer",lambda:self.launch([CTL,"run","mixer"]),"Mixer","chip"))
+        line.append(button("video-display","Monitors and refresh rate",lambda:self.open_page("display"),"Display","chip"))
+        line.append(Gtk.Box(hexpand=True))
+        line.append(button("system-lock-screen","Lock now",lambda:self.launch([CTL,"lock"])))
+        line.append(button("system-shutdown","Open power menu",lambda:self.launch([CTL,"menu","power"])))
+        self.rootbox.append(line)
+        capture=button("document-edit","New Obsidian note · Ctrl+N",self.capture,"Quick capture","capture")
+        capture.get_child().append(Gtk.Box(hexpand=True))
+        capture.get_child().append(label("Super + Shift + N"))
+        self.rootbox.append(capture)
+        self.refresh()
+        self.timer=GLib.timeout_add_seconds(1,self.tick)
+
+    def launch(self,argv):
+        if nv.spawn(argv):
+            self.close()
+        else:
+            self.problem("Could not open "+argv[0])
+
+    def open_page(self,key=None):
+        self.launch([CTL,"settings"]+([key] if key else []))
+
+    def capture(self):
+        self.launch([str(Path(__file__).resolve()),"capture"])
+
+    def set_tile(self,key,on,text):
+        tile,main,sub=self.tiles[key]
+        (tile.add_css_class if on else tile.remove_css_class)("active")
+        sub.set_text(text)
+        sub.set_tooltip_text(text)
+        main.set_sensitive(True)
+
+    def tick(self):
+        if self.closed:
+            return False
+        focus=nv.focus_state()
+        left=int(focus["until"]-time.time()) if focus else 0
+        self.set_tile("focus",left>0,nv.fmt_remaining(left) if left>0 else f'{self.minutes} min')
+        return True
+
+    def refresh(self):
+        self.error.set_visible(False)
+        s=nv.load()
+        self.minutes=s["focus"]["minutes"]
+        self.tick()
+        night=s["night_light"]
+        self.set_tile("night",night["enabled"],str(night["temperature"])+" K" if night["enabled"] else "Off")
+        self.work(connection,lambda value:self.set_tile("network",value!="Disconnected",value))
+        def bt_done(d):
+            self.set_tile("bluetooth",d.get("powered",False),
+                          ("On" if d.get("powered") else "Off") if d["available"] else "Unavailable")
+            self.tiles["bluetooth"][1].set_sensitive(d["available"])
+        self.work(nv.bt_status,bt_done)
+        self.refresh_audio()
+
+    def run_toggle(self,key,action,verb="toggle",*args):
+        self.error.set_visible(False)
+        self.tiles[key][1].set_sensitive(False)
+        def send():
+            try:
+                call(CTL,action,verb,*args)
+                return ""
+            except Exception as e:
+                return str(e)
+        def done(error):
+            self.refresh()
+            if error:
+                self.problem(error)
+        self.work(send,done,True)
+
+    def refresh_audio(self):
+        token=self.generations.copy()
+        def update(data):
+            self.updating=True
+            try:
+                for k,(items,current) in data.items():
+                    if token.get(k)!=self.generations.get(k) or k in self.pending:
+                        continue
+                    device,mute,scale,pct,_,icon,group=self.audio[k]
+                    group.set_sensitive(bool(items))
+                    device.set_sensitive(bool(items))
+                    mute.set_sensitive(bool(current))
+                    scale.set_sensitive(bool(current))
+                    pop=Gtk.Popover()
+                    options=box(True,2,3)
+                    for item in items:
+                        def choose(kind=k,name=item["name"],popup=pop):
+                            popup.popdown()
+                            self.change_audio(kind,"device",name)
+                        option=button("object-select" if item==current else "audio-card",item["description"],choose)
+                        name=label(item["description"],"line")
+                        name.set_max_width_chars(42)
+                        option.get_child().append(name)
+                        options.append(option)
+                    pop.set_child(options)
+                    device.set_popover(pop)
+                    desc=current["description"] if current else "Choose device" if items else "No device"
+                    short=re.sub(r" (Analog Stereo|Analog Surround 2.1|Digital Stereo .*|Mono)$","",desc)
+                    device.set_label(short if len(short)<=31 else short[:30]+"…")
+                    device.set_tooltip_text(desc)
+                    if not current:
+                        pct.set_text("—")
+                        continue
+                    muted=current["mute"]
+                    (mute.add_css_class if muted else mute.remove_css_class)("muted")
+                    mute.get_child().get_first_child().set_from_icon_name(
+                        (("audio-volume-muted" if k=="sink" else "microphone-sensitivity-muted") if muted else icon)+"-symbolic")
+                    vol=round(max((c["value"] for c in current["volume"].values()),default=0)*100/65536)
+                    scale.set_value(min(100,vol))
+                    pct.set_text("Muted" if muted else f"{vol}%")
+            finally:
+                self.updating=False
+        self.work(audio_state,update)
+
+    def slide(self,scale,kind):
+        if self.updating:
+            return
+        val=round(scale.get_value())
+        self.audio[kind][3].set_text(f"{val}%")
+        if kind in self.pending:
+            GLib.source_remove(self.pending[kind][0])
+        def commit():
+            self.pending.pop(kind,None)
+            self.change_audio(kind,"volume",val)
+            return False
+        self.pending[kind]=(GLib.timeout_add(75,commit),val)
+
+    def change_audio(self,k,op,value=None):
+        self.generations[k]=self.generations.get(k,0)+1
+        target=self.audio[k][4]
+        if op=="device":
+            args=["pactl","set-default-"+k,value]
+        elif op=="volume":
+            args=["wpctl","set-volume","-l","1.0",target,str(value)+"%"]
+        else:
+            args=["wpctl","set-mute",target,"toggle"]
+        self.work(lambda:call(*args),lambda _:self.refresh_audio(),True)
+
+    def ask_close(self,*_):
+        GLib.source_remove(self.timer)
+        for k,(timer,value) in self.pending.items():
+            GLib.source_remove(timer)
+            self.change_audio(k,"volume",value)
+        self.pending.clear()
+        return super().ask_close()
+
+
+class App(Adw.Application):
+    def __init__(self,capture,history=False):
+        super().__init__(application_id="io.nullvoid.QuickCapture" if capture else "io.nullvoid.History" if history else "io.nullvoid.Controls")
+        self.history=history
+        self.capture=capture
+        self.mode="new"
+        if capture:
+            self.set_flags(Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+
+    def do_command_line(self,cmd):
+        self.mode="today" if "daily" in cmd.get_arguments()[1:] else "new"
+        self.activate()
+        return 0
+
+    def do_activate(self):
+        win=self.props.active_window
+        if win:
+            if self.capture:
+                win.present()
+                if isinstance(win,Capture):
+                    if self.mode=="today" or not (win.buf.get_char_count() or win.title_field.get_text()):
+                        win.set_mode(self.mode)
+            else:
+                win.close()
+            return
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        style()
+        win=Capture(self,self.mode) if self.capture else History(self) if self.history else Panel(self)
+        win.present()
+
+
+if __name__=="__main__":
+    capture = len(sys.argv)>1 and sys.argv[1] in ("capture","daily")
+    sys.exit(App(capture,sys.argv[1:]==["history"]).run(sys.argv if capture else sys.argv[:1]))

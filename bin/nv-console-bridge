@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""nv-console-bridge — answers Nautilus' "Open in Console" with your terminal.
+
+Nautilus (GNOME Files) doesn't run a terminal command; it makes a D-Bus call:
+    org.gnome.Console  /org/gnome/Console  org.freedesktop.Application.Open(as uris, a{sv})
+and only shows the menu item when that bus name can be started.
+
+NullVoid writes ~/.local/share/dbus-1/services/org.gnome.Console.service pointing here,
+so the session bus starts this tiny service instead. It opens one terminal per folder,
+then exits after a few idle seconds. Turn off in Settings › Appearance › GTK apps.
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+from gi.repository import Gio, GLib
+
+NAME, PATH = "org.gnome.Console", "/org/gnome/Console"
+IDLE_SECONDS = 10
+XML = """
+<node>
+  <interface name="org.freedesktop.Application">
+    <method name="Activate"><arg type="a{sv}" name="platform_data" direction="in"/></method>
+    <method name="Open">
+      <arg type="as" name="uris" direction="in"/>
+      <arg type="a{sv}" name="platform_data" direction="in"/>
+    </method>
+    <method name="ActivateAction">
+      <arg type="s" name="action_name" direction="in"/>
+      <arg type="av" name="parameter" direction="in"/>
+      <arg type="a{sv}" name="platform_data" direction="in"/>
+    </method>
+  </interface>
+</node>"""
+
+
+def terminal_cmd(directory: str) -> list[str]:
+    """kitty first; fall back to other terminals so the menu item never silently fails."""
+    override = os.environ.get("NULLVOID_TERMINAL")
+    if override:
+        return [override, "--directory", directory] if "kitty" in override else [override]
+    if shutil.which("kitty"):
+        return ["kitty", "--directory", directory]
+    for t, flag in (("foot", "--working-directory"), ("alacritty", "--working-directory"),
+                    ("wezterm", None), ("gnome-terminal", "--working-directory")):
+        if shutil.which(t):
+            if t == "wezterm":
+                return ["wezterm", "start", "--cwd", directory]
+            return [t, f"{flag}={directory}"] if t == "gnome-terminal" else [t, flag, directory]
+    return ["xterm"]
+
+
+def launch(directory: str) -> None:
+    if not os.path.isdir(directory):
+        directory = os.path.dirname(directory) or os.path.expanduser("~")
+    if not os.path.isdir(directory):
+        directory = os.path.expanduser("~")
+    subprocess.Popen(terminal_cmd(directory), cwd=directory, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def uri_to_dir(uri: str) -> str:
+    path = Gio.File.new_for_uri(uri).get_path()  # None for non-local (sftp://, trash://…)
+    return path or os.path.expanduser("~")
+
+
+class Bridge:
+    def __init__(self, loop: GLib.MainLoop):
+        self.loop = loop
+        self.timer = 0
+        self.info = Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0]
+
+    def bump(self) -> None:
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add_seconds(IDLE_SECONDS, self.loop.quit)
+
+    def on_call(self, conn, sender, path, iface, method, params, invocation):
+        try:
+            if method == "Open":
+                uris, _ = params.unpack()
+                for u in uris or ["file://" + os.path.expanduser("~")]:
+                    launch(uri_to_dir(u))
+            elif method in ("Activate", "ActivateAction"):
+                launch(os.path.expanduser("~"))
+            invocation.return_value(None)
+        except Exception as e:  # never leave Nautilus waiting on a reply
+            invocation.return_dbus_error("io.nullvoid.ConsoleBridge.Error", str(e))
+        self.bump()
+
+    def on_bus(self, conn, name):
+        conn.register_object(PATH, self.info, self.on_call, None, None)
+        self.bump()
+
+
+def main() -> int:
+    loop = GLib.MainLoop()
+    b = Bridge(loop)
+    Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.NONE,
+                     b.on_bus, None, lambda *_: loop.quit())
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
