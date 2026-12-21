@@ -37,6 +37,7 @@ nvctl — NullVoid desktop control
   focus start [MIN]|stop|toggle|extend MIN|status
   bar toggle                   show/hide waybar
   menu power|wallpaper|binds|clipboard
+  record toggle|stop|status    OBS picker, pause/resume, stop and save
   shot region|screen|window    screenshot → ~/Pictures/Screenshots + clipboard
   volume up|down|mute          brightness up|down
   lock · reload · doctor · backups · version
@@ -454,6 +455,315 @@ def cmd_bt(args: list[str]) -> None:
     die("usage: nvctl bt status|on|off|toggle|devices|scan [SEC]|pair MAC|connect MAC|disconnect MAC|forget MAC")
 
 
+# Kept with nvctl so existing installations can pull the controller and Lua
+# bridge together. OBS only sees this script in its private runtime directory.
+OBS_BRIDGE = r'''-- NullVoid OBS bridge, loaded only inside the dedicated capture instance.
+local obs = obslua
+local dir = os.getenv("NULLVOID_REC_DIR") .. "/"
+local source, item, phase, since, ready = nil, nil, "idle", 0, nil
+
+local function state(next)
+    phase, since = next, os.time()
+    local out = io.open(dir.."state.tmp", "w")
+    if out then
+        out:write(next)
+        out:close()
+        os.rename(dir.."state.tmp", dir.."state")
+    end
+    print("NullVoid: "..next)
+end
+
+local function notify(text)
+    -- Only fixed messages from this script, never source names or user input.
+    os.execute("notify-send -a NullVoid -t 2200 'OBS Studio' '"..text.."' >/dev/null 2>&1 &")
+end
+
+local function clear()
+    if item then
+        obs.obs_sceneitem_remove(item)
+        obs.obs_sceneitem_release(item)
+        item = nil
+    end
+    if source then
+        obs.obs_source_release(source)
+        source = nil
+    end
+    ready = nil
+    state("idle")
+end
+
+local function choose()
+    local current = obs.obs_frontend_get_current_scene()
+    if not current then return end
+    local scene = obs.obs_scene_from_source(current)
+    if not scene or obs.obs_source_get_name(current) ~= "NullVoid Capture" then
+        obs.obs_source_release(current)
+        notify("Select the NullVoid Capture scene first.")
+        return
+    end
+    local opts = obs.obs_data_create()
+    obs.obs_data_set_bool(opts, "ShowCursor", true)
+    source = obs.obs_source_create_private("pipewire-screen-capture-source", "Share selection", opts)
+    obs.obs_data_release(opts)
+    if source then item = obs.obs_scene_add(scene, source) end
+    obs.obs_source_release(current)
+    if not item then
+        clear()
+        notify("PipeWire capture is unavailable. Check OBS.")
+        return
+    end
+    obs.obs_sceneitem_addref(item)
+    local vi = obs.obs_video_info()
+    obs.obs_get_video_info(vi)
+    local size = obs.vec2()
+    size.x, size.y = vi.base_width, vi.base_height
+    obs.obs_sceneitem_set_bounds_type(item, obs.OBS_BOUNDS_SCALE_INNER)
+    obs.obs_sceneitem_set_bounds_alignment(item, 0)
+    obs.obs_sceneitem_set_bounds(item, size)
+    state("selecting")
+end
+
+local pending_pause = nil
+local function tick()
+    local cmd
+    local req
+    if os.rename(dir.."request", dir.."processing") then req = io.open(dir.."processing","r") end
+    if req then
+        local stamp = tonumber(req:read("*l"))
+        if stamp and os.time()-stamp < 30 then cmd = req:read("*l") end
+        req:close()
+        os.remove(dir.."processing")
+    end
+    local active = obs.obs_frontend_recording_active()
+    local paused = active and obs.obs_frontend_recording_paused()
+    local age = os.time()-since
+    if cmd == "stop" then
+        pending_pause = nil
+        if active or phase == "starting" then
+            state("stopping")
+            obs.obs_frontend_recording_stop()
+        else
+            clear()
+            notify("Capture cancelled")
+        end
+        return
+    end
+    if active then
+        if phase == "stopping" then
+            if age > 10 then state("recording"); notify("Still recording. Check OBS.") end
+            return
+        end
+        local now = paused and "paused" or "recording"
+        if pending_pause and os.time()-pending_pause >= 2 and phase==now then
+            notify("OBS could not pause or resume. Check its recording encoder.")
+            pending_pause = nil
+        end
+        if phase ~= now then
+            pending_pause = nil
+            state(now)
+            notify(paused and "Paused · Super+R to resume" or "Recording · Super+Ctrl+R to stop")
+        end
+        if cmd == "toggle" then
+            pending_pause = os.time()
+            obs.obs_frontend_recording_pause(not paused)
+        end
+        return
+    end
+    if phase == "stopping" or phase == "recording" or phase == "paused" then
+        clear()
+        notify("Recording stopped · Check OBS output folder")
+    elseif phase == "starting" then
+        if age >= 12 then
+            obs.obs_frontend_recording_stop()
+            clear()
+            notify("Recording did not start. Check OBS output settings.")
+        end
+    elseif cmd == "toggle" then
+        if source then clear() end
+        choose()
+    elseif phase == "selecting" then
+        if age >= 120 then
+            clear()
+        elseif obs.obs_source_get_width(source)>0 and obs.obs_source_get_height(source)>0
+               and obs.obs_source_active(source) and obs.obs_sceneitem_visible(item) then
+            -- Fresh private source, no restore token. Wait for the portal stream.
+            if not ready then ready = obs.os_gettime_ns() end
+            if obs.os_gettime_ns()-ready >= 350000000 then
+                state("starting")
+                obs.obs_frontend_recording_start()
+            end
+        else
+            ready = nil
+        end
+    end
+end
+
+function script_load(settings)
+    state("idle")
+    obs.timer_add(tick, 125)
+end
+
+function script_unload()
+    obs.timer_remove(tick)
+    if source then clear() end
+end
+'''
+
+
+def recording_config(root, source):
+    """Build a private, empty OBS collection using the current recording preset."""
+    import configparser
+    import json
+    import shutil
+    import uuid
+
+    def config(path):
+        ini = configparser.ConfigParser(interpolation=None, strict=False)
+        ini.optionxform = str
+        with path.open(encoding="utf-8-sig") as f:
+            ini.read_file(f)
+        return ini
+
+    def component(value):
+        if not value or Path(value).name != value or value in (".", ".."):
+            raise ValueError("Select a local OBS profile and scene collection first.")
+        return value
+
+    user = config(source/"user.ini")
+    general = config(source/"global.ini")
+    def location(name):
+        base = general.get("Locations",name,fallback="")
+        return (Path(base)/"obs-studio" if base else source)/"basic"
+    current = location("Profiles")/"profiles"/component(user["Basic"]["ProfileDir"])
+    filename = component(user["Basic"]["SceneCollectionFile"])
+    if not filename.endswith(".json"):
+        filename += ".json"
+    originals = json.loads((location("SceneCollections")/"scenes"/filename).read_text(encoding="utf-8-sig"))
+    profile = config(current/"basic.ini")
+    if profile.get("Output","Mode",fallback="Simple") == "Advanced":
+        if profile.get("AdvOut","RecType",fallback="Standard") != "Standard":
+            raise ValueError("Select Standard recording output in OBS first.")
+        if profile.get("AdvOut","RecEncoder",fallback="none").lower() in ("none",""):
+            raise ValueError("Choose a separate recording encoder in OBS to enable pausing.")
+    elif profile.get("SimpleOutput","RecQuality",fallback="Stream") in ("Stream","Lossless"):
+        raise ValueError("Choose High Quality or Indistinguishable recording quality in OBS to enable pausing.")
+
+    cfg = root/"config"
+    dest = cfg/"obs-studio"
+    out = dest/"basic/profiles/NullVoid"
+    out.mkdir(parents=True)
+    scenes = dest/"basic/scenes"
+    scenes.mkdir()
+    for key in list(profile.sections()):
+        if key not in ("General","Output","AdvOut","SimpleOutput","Video","Audio"):
+            profile.remove_section(key)
+    profile["General"] = {"Name":"NullVoid"}
+    if "AdvOut" in profile:
+        profile["AdvOut"]["FFURL"] = ""
+    with (out/"basic.ini").open("w") as f:
+        profile.write(f, space_around_delimiters=False)
+    if (current/"recordEncoder.json").is_file():
+        shutil.copyfile(current/"recordEncoder.json",out/"recordEncoder.json")
+    version = general.getint("General","LastVersion",fallback=0)
+    (dest/"global.ini").write_text(
+        f"[General]\nEnableAutoUpdates=false\nLastVersion={version}\n[Locations]\n"
+        + "".join(f"{key}={cfg}\n" for key in ("Configuration","Profiles","SceneCollections","PluginManagerSettings")))
+    (dest/"user.ini").write_text(
+        "[General]\nFirstRun=true\n[Basic]\nProfile=NullVoid\nProfileDir=NullVoid\n"
+        "SceneCollection=NullVoid Capture\nSceneCollectionFile=NullVoid.json\nConfigOnNewProfile=false\n"
+        "[BasicWindow]\nPreviewProgramMode=false\nSysTrayEnabled=true\nSysTrayWhenStarted=true\n"
+        "WarnBeforeStoppingRecord=false\nRecordWhenStreaming=false\n")
+    script = root/"capture.lua"
+    script.write_text(OBS_BRIDGE)
+    name = "NullVoid Capture"
+    scene = {"id":"scene","versioned_id":"scene","name":name,"uuid":str(uuid.uuid4()),
+             "settings":{"items":[],"id_counter":0}}
+    collection = {"name":name,"sources":[scene],"current_scene":name,"current_program_scene":name,
+                  "scene_order":[{"name":name}],"groups":[],"modules":{"scripts-tool":[
+                      {"path":str(script),"settings":{}}]}}
+    for key,device in originals.items():
+        if key.startswith(("DesktopAudioDevice","AuxAudioDevice")) and isinstance(device,dict):
+            device["hotkeys"] = {}
+            if device.get("push-to-talk") or device.get("push-to-mute"):
+                device["muted"] = True
+            collection[key] = device
+    (scenes/"NullVoid.json").write_text(json.dumps(collection))
+    return cfg
+
+
+def recording_alive(root):
+    try:
+        pid, start = (root/"pid").read_text().split()
+        status = Path("/proc",str(int(pid)),"stat").read_text().rsplit(")",1)[1].split()
+        return status[0] != "Z" and status[19] == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def cmd_record(args):
+    import fcntl
+    import subprocess
+    import tempfile
+    command = args[0] if args else "toggle"
+    if command not in ("toggle","stop","status"):
+        die("usage: nvctl record toggle|stop|status")
+    try:
+        root = Path(os.environ["XDG_RUNTIME_DIR"])/"nullvoid-obs"
+        if not root.exists() and command=="status":
+            print("idle")
+            return
+        root.mkdir(mode=0o700,exist_ok=True)
+        if root.is_symlink() or root.stat().st_uid!=os.getuid() or root.stat().st_mode & 0o077:
+            raise ValueError("Check the permissions on the NullVoid OBS runtime directory.")
+        with (root/"lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            alive = recording_alive(root)
+            state = root/"state"
+            phase = state.read_text() if alive and state.exists() else ("launching" if alive else "idle")
+            if command=="status":
+                print(phase)
+                return
+            if command=="stop" and not alive:
+                nv.notify("OBS Studio", "No active NullVoid recording.")
+                return
+            request = root/"request"
+            if not alive:
+                if not nv.have("obs"):
+                    raise ValueError("Install native OBS Studio with Lua and PipeWire support first.")
+                state.unlink(missing_ok=True)
+                request.unlink(missing_ok=True)
+                # Expired shortcut sessions contain only disposable OBS configuration.
+                # Keep the last log, and only clean directories created by us.
+                import shutil
+                for previous in root.glob("session-*"):
+                    if not previous.is_symlink() and (previous/".nullvoid-session").is_file():
+                        shutil.rmtree(previous)
+                session = Path(tempfile.mkdtemp(prefix="session-",dir=root))
+                (session/".nullvoid-session").touch(mode=0o600)
+                cfg = recording_config(session, nv.Paths.from_env().config/"obs-studio")
+                env = dict(os.environ, XDG_CONFIG_HOME=str(cfg), NULLVOID_REC_DIR=str(root))
+                with (root/"obs.log").open("w") as log:
+                    proc = subprocess.Popen(["obs","--multi","--minimize-to-tray","--disable-updater"],
+                        stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
+                start = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")",1)[1].split()[19]
+                (root/"pid").write_text(f"{proc.pid} {start}")
+            nv.atomic_write(request,f"{int(time.time())}\n{command}\n")
+        if not alive:
+            for _ in range(200):
+                if not request.exists():
+                    return
+                if proc.poll() is not None:
+                    break
+                time.sleep(.1)
+            # Do not erase a later stop request if launch was slow.
+            if request.exists() and request.read_text().endswith("toggle\n"):
+                request.unlink(missing_ok=True)
+            raise ValueError("Check the OBS tray window and $XDG_RUNTIME_DIR/nullvoid-obs/obs.log.")
+    except Exception as exc:
+        nv.notify("OBS shortcut unavailable",str(exc),urgency="critical")
+        die(str(exc))
+
+
 def cmd_settings(args: list[str]) -> None:
     app = nv.Paths.from_env().bin / "nv-settings"
     if not app.exists():
@@ -478,7 +788,7 @@ def main(argv: list[str]) -> None:
         "get": cmd_get, "set": cmd_set, "keys": cmd_keys,
         "apply": lambda a: nv.apply(), "reset": lambda a: nv.apply(nv.reset_settings()),
         "opacity": cmd_opacity, "wallpaper": cmd_wallpaper, "night": cmd_night, "focus": cmd_focus,
-        "bar": cmd_bar, "menu": cmd_menu, "shot": cmd_shot, "volume": cmd_volume,
+        "bar": cmd_bar, "menu": cmd_menu, "record": cmd_record, "shot": cmd_shot, "volume": cmd_volume,
         "brightness": cmd_brightness, "monitor": cmd_monitor, "bt": cmd_bt, "dpms": cmd_dpms, "run": cmd_run, "settings": cmd_settings,
         "lock": lambda a: nv.lock(), "reload": lambda a: nv.reload_desktop(),
         "session-start": lambda a: print("started:", ", ".join(nv.session_start()) or "nothing"),

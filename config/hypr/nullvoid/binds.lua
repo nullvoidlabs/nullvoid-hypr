@@ -88,6 +88,8 @@ bind(M("Escape"),       run(ctl("lock")),                "Lock screen")
 bind(M("X"),            run(ctl("menu power")),          "Power menu")
 
 -- Screenshots -------------------------------------------------------------
+bind(M("R"),            run(ctl("record toggle")),       "OBS: choose capture / pause / resume")
+bind(M("CTRL + R"),     run(ctl("record stop")),         "OBS: stop and save")
 bind("Print",           run(ctl("shot region")),         "Screenshot region → clipboard + file")
 bind("SHIFT + Print",   run(ctl("shot screen")),         "Screenshot monitor")
 bind("ALT + Print",     run(ctl("shot window")),         "Screenshot window")

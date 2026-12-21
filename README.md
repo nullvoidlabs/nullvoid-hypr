@@ -72,6 +72,22 @@ Sync covers 24 managed files, including the portable desktop preset, the marked 
 Each pull stores private originals under `~/.local/share/nullvoid/github/backups/`. Use **Open pull backups** to find them. Each folder contains a manifest mapping saved files to their original paths. The panel attempts to restore completed writes if a later write fails.
 
 
+### OBS recording
+
+Use native OBS Studio with Lua scripting, PipeWire screen capture and the Hyprland desktop portal. Open OBS once, set your recording destination and encoder, and check the audio device mute states. Choose a dedicated recording encoder in Advanced mode or High Quality / Indistinguishable in Simple mode.
+
+| Shortcut | Action |
+| --- | --- |
+| Super+R while idle | Open the system picker. Recording starts after you share a source. |
+| Super+R while recording | Pause or resume the same file. |
+| Super+Ctrl+R | Stop and finalize the recording, or cancel a pending selection. |
+
+The picker offers the targets supported by the installed portal. Choose a workspace, window, monitor or region. A monitor captures everything visible on that display, potentially including notifications. Press Super+R again to retry a cancelled selection. Pending selections time out after two minutes.
+
+The first shortcut launches a separate OBS tray instance using a temporary collection. It copies your current profile’s recording settings and global audio devices, including their mute states. Audio is independent of the visual selection. Existing scene overlays and per-scene sources are excluded. The shortcut controls only this instance. Quit it from the tray when finished or to pick up new OBS preferences. Your next shortcut will recreate it.
+
+Run `nvctl record status` to check its state. For startup errors, inspect `$XDG_RUNTIME_DIR/nullvoid-obs/obs.log`. This directory is local to your login session. The integration does not require the OBS WebSocket server.
+
 ### Notifications
 
 Press **Super+Ctrl+N** or select the bell in Control Center. Type to search applications, titles and messages. Press **Ctrl+R** to refresh. Press **Esc** or repeat the shortcut to close. The list reads the current Mako history buffer and filters out NullVoid volume and brightness overlays. History is never saved by the panel.
@@ -165,7 +181,7 @@ nvctl doctor                            # health check
 
 ```bash
 python3 tests/check_config.py                    # Lua config × Hyprland 0.55/0.56/0.57 registries (60 runs)
-python3 -m pytest tests/test_nvcore.py tests/test_sync.py                         # backend unit tests
+python3 -m pytest tests/test_nvcore.py tests/test_sync.py tests/test_record.py                         # backend unit tests
 bash tests/sandbox_install_test.sh "$(command -v Hyprland)"   # install → reinstall → bad-config → restore
 ```
 
