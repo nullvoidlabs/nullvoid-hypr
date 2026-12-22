@@ -1372,23 +1372,21 @@ class Capture(Popup):
             with publish_images(VAULT,body,self.images):
                 if self.mode=="new":
                     folder=self.options[self.picker.get_selected()]
-                    save_note(VAULT,folder,title,body)
+                    saved=save_note(VAULT,folder,title,body)
                     try:
                         STATE.parent.mkdir(parents=True,exist_ok=True)
                         nv.atomic_write(STATE,folder+"\n")
                     except OSError:
                         pass
-                    detail=folder if folder!="." else VAULT.name
                 else:
                     path=self.daily if self.mode=="today" else self.notes.selected
                     append_note(VAULT,path,title,body,self.mode=="today")
-                    detail=str(path)
+                    saved=VAULT/path
         except (OSError,ValueError) as exc:
             self.problem(exc)
             return
         self.saved=True
-        nv.spawn(["notify-send","-a","NullVoid","-t","1700","Note saved" if self.mode=="new" else "Note updated",
-                  "Obsidian · "+GLib.markup_escape_text(detail)])
+        notify_note(saved,self.mode=="new")
         self.close()
 
     def ask_close(self,*_):
@@ -1432,11 +1430,91 @@ def recording_folder(item):
     return None
 
 
-def history_action(item, apps):
+def note_store():
+    return Path(os.environ["XDG_RUNTIME_DIR"])/"nullvoid-notes"
+
+
+def note_link(token):
+    from urllib.parse import quote
+    if not re.fullmatch("[0-9a-f]{32}",token):
+        return None
+    try:
+        relative=Path((note_store()/token).read_text())
+        vault=VAULT.resolve(strict=True)
+        note=(vault/relative).resolve(strict=True)
+        if (not relative.is_absolute() and note.is_relative_to(vault)
+                and note.suffix.casefold()==".md" and note.is_file()):
+            return "obsidian://open?path="+quote(str(note),safe="")
+    except (KeyError,OSError,ValueError,RuntimeError):
+        pass
+    return None
+
+
+def notify_note(saved,created):
+    import secrets
+    title="Note saved" if created else "Note updated"
+    try:
+        relative=saved.resolve().relative_to(VAULT.resolve())
+        store=note_store()
+        store.mkdir(mode=0o700,exist_ok=True)
+        token=secrets.token_hex(16)
+        nv.atomic_write(store/token,str(relative))
+        entries=[p for p in store.iterdir() if re.fullmatch("[0-9a-f]{32}",p.name)]
+        for old in sorted(entries,key=lambda p:p.stat().st_mtime_ns)[:-64]:
+            old.unlink(missing_ok=True)
+        # The editor closes immediately. Only the helper waits for a click.
+        if nv.spawn([str(Path(__file__).resolve()),"note-popup",token,title]):
+            return
+    except (KeyError,OSError,ValueError):
+        pass
+    nv.notify(title,"Obsidian · "+GLib.markup_escape_text(saved.name))
+
+
+def note_popup(token,title):
+    uri=note_link(token)
+    if not uri:
+        return
+    body="Obsidian · "+GLib.markup_escape_text((note_store()/token).read_text())
+    result=nv.run(["notify-send","-a","NullVoid","-t","5000",
+                   "--category=nullvoid.note."+token,"--action=default=Open note",
+                   "--",title,body],timeout=15)
+    if "default" in result.stdout.splitlines() and note_link(token)==uri:
+        nv.spawn(["xdg-open",uri])
+    elif result.returncode not in (0,127):
+        nv.notify(title,body)
+
+
+def conversation_links():
+    """Index unique local names only. Never read prompts or message bodies."""
+    import sqlite3
+    root=Path(os.environ.get("CODEX_HOME") or HOME/".codex")
+    links={}
+    try:
+        from contextlib import closing
+        uri=(root/"state_5.sqlite").absolute().as_uri()+"?mode=ro"
+        with closing(sqlite3.connect(uri,uri=True,timeout=0.15)) as db:
+            for ident,name,archived in db.execute("SELECT id,name,archived FROM threads WHERE name IS NOT NULL"):
+                key=name.strip()
+                if not key or key in links or archived or not re.fullmatch(
+                        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",ident or ""):
+                    links[key]=None
+                else:
+                    links[key]="codex://threads/"+ident
+    except (sqlite3.Error,OSError,TypeError,AttributeError):
+        return {}
+    return links
+
+
+def history_action(item, apps, conversations=None):
     folder=recording_folder(item)
     if folder:
         return "Open folder", ["xdg-open",str(folder)]
     entry=item.get("desktop_entry") or ""
+    if entry in ("chatgpt","chatgpt.desktop") and conversations:
+        import html
+        uri=conversations.get(html.unescape(item.get("summary") or "").strip())
+        if uri:
+            return "Open conversation", ["xdg-open",uri]
     if item.get("app_name")=="NullVoid":
         title=item.get("summary")
         if title=="NullVoid updates available":
@@ -1445,6 +1523,11 @@ def history_action(item, apps):
             pictures=Path(os.environ.get("XDG_PICTURES_DIR",HOME/"Pictures"))
             return "Open screenshots", ["xdg-open",str(pictures/"Screenshots")]
         if title in ("Note saved","Note updated"):
+            category=item.get("category") or ""
+            if category.startswith("nullvoid.note."):
+                uri=note_link(category.removeprefix("nullvoid.note."))
+                if uri:
+                    return "Open note", ["xdg-open",uri]
             entry="md.obsidian.Obsidian"
     # Expired action IDs cannot be replayed. Resolve only installed launchers,
     # without executing commands or opening URLs from the notification.
@@ -1462,8 +1545,10 @@ def recent_notifications():
         return html.unescape(re.sub(r"</?(?:i|b|u|a|img)(?:\s[^>]*)?>","",s or "",flags=re.I)).strip()
     apps={a.get_id().removesuffix(".desktop").casefold():a
           for a in Gio.AppInfo.get_all() if a.get_id() and a.should_show()}
+    chats=conversation_links() if any(i.get("desktop_entry") in ("chatgpt","chatgpt.desktop")
+                                      for i in items) else {}
     return [(item.get("app_name") or "Notification",plain(item.get("summary")),
-             plain(item.get("body")),*history_action(item,apps))
+             plain(item.get("body")),*history_action(item,apps,chats))
             for item in items if item.get("app_name")!="nullvoid-osd"]
 
 
@@ -1816,5 +1901,7 @@ class App(Adw.Application):
 
 
 if __name__=="__main__":
+    if len(sys.argv)==4 and sys.argv[1]=="note-popup":
+        sys.exit(note_popup(sys.argv[2],sys.argv[3]))
     capture = len(sys.argv)>1 and sys.argv[1] in ("capture","daily")
     sys.exit(App(capture,sys.argv[1:]==["history"]).run(sys.argv if capture else sys.argv[:1]))

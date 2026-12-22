@@ -96,6 +96,10 @@ Run `nvctl record status` to check its state. For startup errors, inspect `$XDG_
 
 Click the Waybar bell, press **Super+Ctrl+N** or select the bell in Control Center. Click anywhere on a card to take the action shown at the top right. Saved recordings open their folder. For expired app notifications, the card opens the installed app when available, which may take you to its main window. **Show details** reveals selectable text for entries without a launch target. Type to search applications, titles and messages. Press **Ctrl+R** to refresh. Press **Esc** or repeat the shortcut to close. The list reads the current Mako history buffer and filters out NullVoid volume and brightness overlays. History is never saved by the panel.
 
+**Open conversation** uses an exact, unique ChatGPT notification title match against local Codex thread names. The panel reads only IDs, names and archive status from the local state_5.sqlite database in read-only mode. No chat content is sent anywhere. Missing or ambiguous matches, renamed threads and unsupported database versions fall back to opening the app.
+
+Click a new Quick Capture popup or its **Open note** history card to open the saved file in Obsidian. This also works for appends and daily notes. The last 64 file references stay in the private login runtime directory. Older entries without a reference open Obsidian.
+
 ### Power
 
 Open **Super+I → Power** to adjust the inactivity timers. The desktop preset locks after 30 minutes, turns displays off after 45 minutes and suspends after 60 minutes. All three count from the last input. Set any timer to **0** to disable that step. The session also locks before sleep. Applications that inhibit idle can delay these actions.
@@ -189,7 +193,7 @@ nvctl doctor                            # health check
 
 ```bash
 python3 tests/check_config.py                    # Lua config × Hyprland 0.55/0.56/0.57 registries (60 runs)
-python3 -m pytest tests/test_nvcore.py tests/test_sync.py tests/test_record.py                         # backend unit tests
+python3 -B tests/notification_links.py\npython3 -m pytest tests/test_nvcore.py tests/test_sync.py tests/test_record.py                         # backend unit tests
 bash tests/sandbox_install_test.sh "$(command -v Hyprland)"   # install → reinstall → bad-config → restore
 ```
 
