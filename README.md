@@ -84,6 +84,8 @@ Use native OBS Studio with Lua scripting, PipeWire screen capture and the Hyprla
 
 Waybar shows a red **● REC** timer beside the clock during a NullVoid recording. Left-click to pause or resume, and right-click to stop and save. The amber **Ⅱ PAUSED** timer excludes time spent paused. It survives Waybar reloads and disappears when recording ends. If you pulled the update while the shortcut OBS instance was running, stop recording and exit that tray instance once so the new bridge loads on the next launch.
 
+When OBS finishes saving, click the notification to open the recording folder. It shows the filename and duration. NullVoid uses ffprobe when available and falls back to the active recording timer. The **Open folder** button in notification history uses a local reference kept for up to 64 recordings in the current login session.
+
 The picker offers the targets supported by the installed portal. Choose a workspace, window, monitor or region. A monitor captures everything visible on that display, potentially including notifications. Press Super+R again to retry a cancelled selection. Pending selections time out after two minutes.
 
 The first shortcut launches a separate OBS tray instance using a temporary collection. It copies your current profile’s recording settings and global audio devices, including their mute states. Audio is independent of the visual selection. Existing scene overlays and per-scene sources are excluded. The shortcut controls only this instance. Quit it from the tray when finished or to pick up new OBS preferences. Your next shortcut will recreate it.
@@ -92,7 +94,11 @@ Run `nvctl record status` to check its state. For startup errors, inspect `$XDG_
 
 ### Notifications
 
-Press **Super+Ctrl+N** or select the bell in Control Center. Type to search applications, titles and messages. Press **Ctrl+R** to refresh. Press **Esc** or repeat the shortcut to close. The list reads the current Mako history buffer and filters out NullVoid volume and brightness overlays. History is never saved by the panel.
+Click the Waybar bell, press **Super+Ctrl+N** or select the bell in Control Center. Type to search applications, titles and messages. Press **Ctrl+R** to refresh. Press **Esc** or repeat the shortcut to close. The list reads the current Mako history buffer and filters out NullVoid volume and brightness overlays. History is never saved by the panel.
+
+### Power
+
+Open **Super+I → Power** to adjust the inactivity timers. The desktop preset locks after 30 minutes, turns displays off after 45 minutes and suspends after 60 minutes. All three count from the last input. Set any timer to **0** to disable that step. The session also locks before sleep. Applications that inhibit idle can delay these actions.
 
 ### Obsidian Quick Capture
 

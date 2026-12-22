@@ -51,6 +51,7 @@ SECTIONS = [
     ("glass", "Opacity & Blur", "weather-fog-symbolic"),
     ("motion", "Motion", "media-playback-start-symbolic"),
     ("wallpaper", "Wallpaper", "image-x-generic-symbolic"),
+    ("power", "Power", "system-shutdown-symbolic"),
     ("comfort", "Comfort & Focus", "weather-clear-night-symbolic"),
     ("bar", "Bar & Terminal", "utilities-terminal-symbolic"),
     ("display", "Display & Input", "video-display-symbolic"),
@@ -129,7 +130,7 @@ class Window(Adw.ApplicationWindow):
             "network": lambda: Network(self),
             "github": lambda: github_page(self),
             "appearance": self.page_appearance, "glass": self.page_glass, "motion": self.page_motion,
-            "wallpaper": self.page_wallpaper, "comfort": self.page_comfort, "bar": self.page_bar,
+            "wallpaper": self.page_wallpaper, "comfort": self.page_comfort, "power": self.page_power, "bar": self.page_bar,
             "display": self.page_display, "bluetooth": self.page_bluetooth, "system": self.page_system,
         }
         for key, title, _icon in SECTIONS:
@@ -209,7 +210,8 @@ class Window(Adw.ApplicationWindow):
     def matches(self, row):
         synonyms = {"network":"wifi wi-fi vpn lan ethernet dns ip bridge internet",
                     "display":"screen monitor keyboard mouse layout hdr vrr",
-                    "comfort":"idle sleep lock dnd night light",
+                    "power":"idle sleep lock suspend display screen off inactivity timers",
+                    "comfort":"dnd night light",
                     "glass":"opacity transparency blur", "motion":"speed animations performance",
                     "bar":"waybar kitty font", "system":"doctor backup restore",
                     "appearance":"colors accent icons theme", "bluetooth":"pair headset",
@@ -654,10 +656,28 @@ class Window(Adw.ApplicationWindow):
         page.add(g)
         self.periodic(page, 1, self._sync_focus)
 
-        g = self.group("Idle", "0 disables a step.")
-        g.add(self.spin("idle.lock_minutes", "Lock after (minutes)", 0, 240))
-        g.add(self.spin("idle.screen_off_minutes", "Screen off after (minutes)", 0, 240))
-        g.add(self.spin("idle.suspend_minutes", "Suspend after (minutes)", 0, 480))
+        return page
+
+    def page_power(self):
+        page = Adw.PreferencesPage()
+        g = self.group("Inactivity timers", "Minutes since your last input. Each timer starts at the same time. Set a timer to 0 to disable it.")
+        for key, title, limit, hint in (
+            ("lock", "Lock session", 240, "Require your password to return"),
+            ("screen_off", "Turn off displays", 240, "Keep apps running with the screens off"),
+            ("suspend", "Sleep", 480, "Lock the session and suspend the computer"),
+        ):
+            row = self.spin(f"idle.{key}_minutes", title, 0, limit)
+            def describe(r, *_, hint=hint):
+                minutes = int(r.get_value())
+                delay = f"After {minutes} min" if minutes else "Disabled"
+                r.set_subtitle(esc(f"{delay} · {hint}"))
+            row.connect("notify::value", describe)
+            describe(row)
+            g.add(row)
+        page.add(g)
+        g = self.group("Session")
+        g.add(self.button_row("Power menu", "Lock, sleep, restart or shut down · Super+X",
+                              "Open", lambda: nv.spawn([str(nv.Paths.from_env().nvctl), "menu", "power"])))
         page.add(g)
         return page
 

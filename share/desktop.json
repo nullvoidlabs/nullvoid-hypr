@@ -32,8 +32,8 @@
   },
   "idle": {
     "lock_minutes": 30,
-    "screen_off_minutes": 60,
-    "suspend_minutes": 0
+    "screen_off_minutes": 45,
+    "suspend_minutes": 60
   },
   "input": {
     "kb_layout": "us",

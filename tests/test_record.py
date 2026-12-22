@@ -115,3 +115,47 @@ def test_waybar_controls(tmp_path,monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR",str(tmp_path))
     ctl["cmd_record"](["pause"])
     assert not (tmp_path/"nullvoid-obs/request").exists()
+
+
+def test_saved_notification(tmp_path, monkeypatch):
+    nv = ctl["nv"]
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    root = tmp_path/"nullvoid-obs"
+    root.mkdir()
+    video = tmp_path/"Test & 'clips'"/"1 < 2.mkv"
+    video.parent.mkdir()
+    video.write_bytes(b"sample")
+    (root/"saved-123").write_text("62000000000\n"+str(video))
+    calls, opened = [], []
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "3661.25" if argv[0]=="ffprobe" else "default\n")
+    monkeypatch.setattr(nv, "run", run)
+    monkeypatch.setattr(nv, "spawn", opened.append)
+    ctl["cmd_recording_saved"](["123"])
+    assert calls[-1][-2]=="Recording saved · 01:01:01"
+    assert "1 &lt; 2.mkv" in calls[-1][-1]
+    assert "--category=nullvoid.recording.123" in calls[-1]
+    assert opened==[["xdg-open", str(video.parent)]]
+    calls.clear()
+    def dismissed(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 127 if argv[0]=="ffprobe" else 0, "")
+    monkeypatch.setattr(nv, "run", dismissed)
+    ctl["cmd_recording_saved"](["123"])
+    assert calls[-1][-2].endswith("01:02")
+    assert len(opened)==1
+
+
+def test_bell_and_idle_timers(tmp_path):
+    nv = ctl["nv"]
+    paths = nv.Paths(tmp_path)
+    cfg = nv.gen_waybar_config(nv.DEFAULTS, paths)
+    assert "custom/notifications" in cfg["modules-right"]
+    assert cfg["custom/notifications"]["on-click"].endswith("nv-panel history")
+    settings = {"idle":dict(lock_minutes=30, screen_off_minutes=45, suspend_minutes=60)}
+    idle = nv.gen_hypridle(settings, paths)
+    assert all(f"timeout = {t}\n" in idle for t in (1800,2700,3600))
+    assert "systemctl suspend" in idle
+    settings["idle"]["suspend_minutes"]=0
+    assert "systemctl suspend" not in nv.gen_hypridle(settings, paths)

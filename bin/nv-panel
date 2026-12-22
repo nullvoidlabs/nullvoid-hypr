@@ -1413,13 +1413,30 @@ class Capture(Popup):
         return True
 
 
+def recording_folder(item):
+    # Never treat notification text as a file path or a command.
+    match = re.fullmatch(r"nullvoid\.recording\.([0-9]{1,24})", item.get("category") or "")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime or not match or item.get("app_name") != "NullVoid":
+        return None
+    try:
+        record = Path(runtime)/"nullvoid-obs"/("saved-"+match[1])
+        _, name = record.read_text().split("\n", 1)
+        video = Path(name)
+        if video.is_absolute() and video.parent.is_dir():
+            return video.parent
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def recent_notifications():
     import html
     result=subprocess.run(["makoctl","history","-j"],capture_output=True,timeout=3,check=True)
     items=json.loads(result.stdout)
     def plain(s):
         return html.unescape(re.sub(r"</?(?:i|b|u|a|img)(?:\s[^>]*)?>","",s or "",flags=re.I)).strip()
-    return [(item.get("app_name") or "Notification",plain(item.get("summary")),plain(item.get("body")))
+    return [(item.get("app_name") or "Notification",plain(item.get("summary")),plain(item.get("body")),recording_folder(item))
             for item in items if item.get("app_name")!="nullvoid-osd"]
 
 
@@ -1455,16 +1472,22 @@ class History(Popup):
             self.cards.remove(self.cards.get_first_child())
         terms=self.search.get_text().casefold().split()
         count=0
-        for app,title,body in self.items:
+        for app,title,body,folder in self.items:
             if not all(t in " ".join((app,title,body)).casefold() for t in terms):
                 continue
             card=box(True,4,0,"tile")
             card.append(label(app,"value"))
+            if folder:
+                body=body.removesuffix("\nClick to open folder")
             for text,style in ((title,"line"),(body,"small")):
                 if text:
                     line=Gtk.Label(label=text,xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR,selectable=True)
                     line.add_css_class(style)
                     card.append(line)
+            if folder:
+                action=Gtk.Button(label="Open folder",halign=Gtk.Align.START)
+                action.connect("clicked",lambda _,path=folder: nv.spawn(["xdg-open",str(path)]))
+                card.append(action)
             self.cards.append(card)
             count+=1
         self.status.set_text((f"{count} of {len(self.items)} notifications" if self.items else "No recent notifications")

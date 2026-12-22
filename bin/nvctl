@@ -466,10 +466,13 @@ local source, item, phase, since, ready = nil, nil, "idle", 0, nil
 
 -- Persist only transitions. Linux OBS and Python both use CLOCK_MONOTONIC.
 local elapsed, started = 0, nil
+local duration = nil
 local function state(next)
     local now = obs.os_gettime_ns()
     if started then elapsed = elapsed + now - started end
     started = next == "recording" and now or nil
+    if next == "selecting" then duration = nil
+    elseif next == "recording" or duration then duration = elapsed end
     if next == "idle" or next == "selecting" then elapsed = 0 end
     if next == "recording" or next == "paused" then
         local timer = io.open(dir.."timer.tmp", "w")
@@ -589,7 +592,6 @@ local function tick()
     end
     if phase == "stopping" or phase == "recording" or phase == "paused" then
         clear()
-        notify("Recording stopped · Check OBS output folder")
     elseif phase == "starting" then
         if age >= 12 then
             obs.obs_frontend_recording_stop()
@@ -616,7 +618,26 @@ local function tick()
     end
 end
 
+local function on_event(event)
+    if event ~= obs.OBS_FRONTEND_EVENT_RECORDING_STOPPED or not duration then return end
+    local ns = duration
+    if started then ns = elapsed + obs.os_gettime_ns() - started end
+    duration = nil
+    local ok, path = pcall(obs.obs_frontend_get_last_recording)
+    local id = string.format("%.0f", obs.os_gettime_ns())
+    local out = ok and path and path ~= "" and io.open(dir.."saved-"..id, "w")
+    if not out then
+        notify("Recording stopped · Check OBS output folder")
+        return
+    end
+    -- Only the numeric handle crosses the shell boundary.
+    out:write(string.format("%.0f\n",ns)..path)
+    out:close()
+    os.execute('"$NULLVOID_CTL" recording-saved '..id..' >/dev/null 2>&1 &')
+end
+
 function script_load(settings)
+    obs.obs_frontend_add_event_callback(on_event)
     state("idle")
     obs.timer_add(tick, 125)
 end
@@ -718,6 +739,57 @@ def recording_alive(root):
         return False
 
 
+def format_duration(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return (f"{hours:02d}:" if hours else "") + f"{minutes:02d}:{seconds:02d}"
+
+
+def cmd_recording_saved(args):
+    import html
+    if len(args) != 1 or not args[0].isdecimal():
+        return
+    if "NULLVOID_DESKTOP_CONFIG" in os.environ:
+        config = os.environ.pop("NULLVOID_DESKTOP_CONFIG")
+        if config:
+            os.environ["XDG_CONFIG_HOME"] = config
+        else:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+    root = Path(os.environ["XDG_RUNTIME_DIR"])/"nullvoid-obs"
+    token = args[0]
+    try:
+        ns, name = (root/("saved-"+token)).read_text().split("\n", 1)
+        video = Path(name)
+        seconds = int(ns)/1e9
+        if not video.is_absolute() or not video.is_file() or not video.stat().st_size:
+            raise ValueError
+    except (OSError, ValueError):
+        nv.notify("Recording stopped", "Could not verify the file. Check OBS output settings.")
+        return
+    # Prefer the finalized media timeline, including any encoder delay.
+    probe = nv.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                    "-of", "default=nw=1:nk=1", str(video)], timeout=3)
+    try:
+        if probe.returncode == 0:
+            seconds = int(float(probe.stdout))
+    except (ValueError, OverflowError):
+        pass
+    for old in sorted(root.glob("saved-[0-9]*"), key=lambda p: (len(p.name), p.name))[:-64]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    title = "Recording saved · " + format_duration(seconds)
+    body = html.escape(video.name)
+    result = nv.run(["notify-send", "-a", "NullVoid", "-i", "video-x-generic", "-t", "10000",
+                     "--category=nullvoid.recording."+token, "--action=default=Open folder",
+                     "--", title, body+"\nClick to open folder"], timeout=25)
+    if "default" in result.stdout.splitlines():
+        nv.spawn(["xdg-open", str(video.parent)])
+    elif result.returncode not in (0, 127):
+        nv.notify(title, body)
+
+
 def recording_indicator(root):
     hidden = {"text": "", "class": "idle", "tooltip": ""}
     try:
@@ -729,9 +801,7 @@ def recording_indicator(root):
             nanoseconds += max(0, time.monotonic_ns()-int(started))
     except (OSError, ValueError):
         return hidden
-    minutes, seconds = divmod(max(0, nanoseconds)//1_000_000_000, 60)
-    hours, minutes = divmod(minutes, 60)
-    duration = (f"{hours:02d}:" if hours else "") + f"{minutes:02d}:{seconds:02d}"
+    duration = format_duration(nanoseconds//1_000_000_000)
     label, action = ("Ⅱ PAUSED", "resume") if phase == "paused" else ("● REC", "pause")
     return {"text":f"{label}  {duration}", "class":phase,
             "tooltip":f"OBS · Left-click to {action} · Right-click to stop and save"}
@@ -798,7 +868,9 @@ def cmd_record(args):
                 session = Path(tempfile.mkdtemp(prefix="session-",dir=root))
                 (session/".nullvoid-session").touch(mode=0o600)
                 cfg = recording_config(session, nv.Paths.from_env().config/"obs-studio")
-                env = dict(os.environ, XDG_CONFIG_HOME=str(cfg), NULLVOID_REC_DIR=str(root))
+                env = dict(os.environ, XDG_CONFIG_HOME=str(cfg), NULLVOID_REC_DIR=str(root),
+                           NULLVOID_CTL=str(Path(__file__).resolve()),
+                           NULLVOID_DESKTOP_CONFIG=os.environ.get("XDG_CONFIG_HOME",""))
                 with (root/"obs.log").open("w") as log:
                     proc = subprocess.Popen(["obs","--multi","--minimize-to-tray","--disable-updater"],
                         stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
@@ -842,6 +914,7 @@ def main(argv: list[str]) -> None:
         return
     cmd, args = argv[0], argv[1:]
     table = {
+        "recording-saved": cmd_recording_saved,
         "get": cmd_get, "set": cmd_set, "keys": cmd_keys,
         "apply": lambda a: nv.apply(), "reset": lambda a: nv.apply(nv.reset_settings()),
         "opacity": cmd_opacity, "wallpaper": cmd_wallpaper, "night": cmd_night, "focus": cmd_focus,
