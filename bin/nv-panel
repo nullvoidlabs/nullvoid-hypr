@@ -128,6 +128,8 @@ window.nv { background: #0e1218; color:#d4dce8; font-family: 'JetBrainsMono Nerd
 .nv .eyebrow { color: @accent_color; font-size: 11px; font-weight: bold; letter-spacing: 1.6px; }
 .nv .card, .nv .tile, .nv .paper { background:#171e29; border:1px solid #263041; border-radius:15px; }
 .nv .tile { padding: 7px 11px; }
+.nv button.history { padding: 10px 12px; color:#d4dce8; }
+.nv button.history:hover, .nv button.history:focus-visible { background:#222c3c; border-color:@accent_color; }
 .nv .tile.active { background: alpha(@accent_color,0.135); border-color:alpha(@accent_color,0.38); }
 .nv button { border-radius:10px; font-weight: 500; }
 .nv button.flat { background: transparent; color:#d4dce8; padding:6px; }
@@ -1430,13 +1432,38 @@ def recording_folder(item):
     return None
 
 
+def history_action(item, apps):
+    folder=recording_folder(item)
+    if folder:
+        return "Open folder", ["xdg-open",str(folder)]
+    entry=item.get("desktop_entry") or ""
+    if item.get("app_name")=="NullVoid":
+        title=item.get("summary")
+        if title=="NullVoid updates available":
+            return "Review updates", [CTL,"settings","github"]
+        if title=="Screenshot saved":
+            pictures=Path(os.environ.get("XDG_PICTURES_DIR",HOME/"Pictures"))
+            return "Open screenshots", ["xdg-open",str(pictures/"Screenshots")]
+        if title in ("Note saved","Note updated"):
+            entry="md.obsidian.Obsidian"
+    # Expired action IDs cannot be replayed. Resolve only installed launchers,
+    # without executing commands or opening URLs from the notification.
+    target=apps.get(entry.removesuffix(".desktop").casefold())
+    if target:
+        return "Open "+target.get_display_name(), target
+    return "Show details", None
+
+
 def recent_notifications():
     import html
     result=subprocess.run(["makoctl","history","-j"],capture_output=True,timeout=3,check=True)
     items=json.loads(result.stdout)
     def plain(s):
         return html.unescape(re.sub(r"</?(?:i|b|u|a|img)(?:\s[^>]*)?>","",s or "",flags=re.I)).strip()
-    return [(item.get("app_name") or "Notification",plain(item.get("summary")),plain(item.get("body")),recording_folder(item))
+    apps={a.get_id().removesuffix(".desktop").casefold():a
+          for a in Gio.AppInfo.get_all() if a.get_id() and a.should_show()}
+    return [(item.get("app_name") or "Notification",plain(item.get("summary")),
+             plain(item.get("body")),*history_action(item,apps))
             for item in items if item.get("app_name")!="nullvoid-osd"]
 
 
@@ -1467,28 +1494,59 @@ class History(Popup):
             self.render()
         self.work(recent_notifications,ready)
 
+    def activate_item(self,row,target):
+        if target is None:
+            details=row.get_next_sibling()
+            details.set_visible(not details.get_visible())
+            row.action_label.set_text(
+                "Hide details" if details.get_visible() else "Show details")
+            return
+        try:
+            if isinstance(target,list):
+                ok=nv.spawn(target)
+            else:
+                ok=target.launch([],self.get_display().get_app_launch_context())
+            if not ok:
+                self.problem("Could not open this notification’s destination.")
+                return
+            self.close()
+        except GLib.Error as exc:
+            self.problem(exc)
+
     def render(self,*_):
         while self.cards.get_first_child():
             self.cards.remove(self.cards.get_first_child())
         terms=self.search.get_text().casefold().split()
         count=0
-        for app,title,body,folder in self.items:
+        for app,title,body,action,target in self.items:
             if not all(t in " ".join((app,title,body)).casefold() for t in terms):
                 continue
-            card=box(True,4,0,"tile")
-            card.append(label(app,"value"))
-            if folder:
+            row=Gtk.Button(css_classes=["tile","history"])
+            row.set_cursor_from_name("pointer")
+            card=box(True,4)
+            header=box()
+            header.append(label(app,"value",True))
+            row.action_label=label(action+"  ›","value")
+            header.append(row.action_label)
+            card.append(header)
+            if action=="Open folder":
                 body=body.removesuffix("\nClick to open folder")
-            for text,style in ((title,"line"),(body,"small")):
+            for text,style in ((title,"line"),(body if target is not None else "","small")):
                 if text:
-                    line=Gtk.Label(label=text,xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR,selectable=True)
+                    line=Gtk.Label(label=text,xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR)
                     line.add_css_class(style)
+                    if target is None:
+                        line.set_lines(2)
+                        line.set_ellipsize(Pango.EllipsizeMode.END)
                     card.append(line)
-            if folder:
-                action=Gtk.Button(label="Open folder",halign=Gtk.Align.START)
-                action.connect("clicked",lambda _,path=folder: nv.spawn(["xdg-open",str(path)]))
-                card.append(action)
-            self.cards.append(card)
+            row.set_child(card)
+            row.connect("clicked",self.activate_item,target)
+            self.cards.append(row)
+            if target is None:
+                details=Gtk.Label(label=body or title or app,
+                                  xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                  selectable=True,visible=False)
+                self.cards.append(details)
             count+=1
         self.status.set_text((f"{count} of {len(self.items)} notifications" if self.items else "No recent notifications")
                              +"   ·   Ctrl+R  Refresh")

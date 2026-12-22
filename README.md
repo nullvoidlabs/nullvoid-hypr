@@ -94,7 +94,7 @@ Run `nvctl record status` to check its state. For startup errors, inspect `$XDG_
 
 ### Notifications
 
-Click the Waybar bell, press **Super+Ctrl+N** or select the bell in Control Center. Type to search applications, titles and messages. Press **Ctrl+R** to refresh. Press **Esc** or repeat the shortcut to close. The list reads the current Mako history buffer and filters out NullVoid volume and brightness overlays. History is never saved by the panel.
+Click the Waybar bell, press **Super+Ctrl+N** or select the bell in Control Center. Click anywhere on a card to take the action shown at the top right. Saved recordings open their folder. For expired app notifications, the card opens the installed app when available, which may take you to its main window. **Show details** reveals selectable text for entries without a launch target. Type to search applications, titles and messages. Press **Ctrl+R** to refresh. Press **Esc** or repeat the shortcut to close. The list reads the current Mako history buffer and filters out NullVoid volume and brightness overlays. History is never saved by the panel.
 
 ### Power
 
