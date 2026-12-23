@@ -48,3 +48,30 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (vault/today).read_text()=="## Tasks\n* call\n* reply\n## Journal\n"
     assert not list(vault.rglob(".capture-*"))
     print("PASS heading index, middle inserts, lists, daily note and stale draft protection")
+
+    def edit(path,index,new_body,daily=False):
+        text,sections=p["read_sections"](vault,path)
+        selection=(text,sections[index],False)
+        p["append_note"](vault,path,"",new_body,daily,selection,editing=True)
+
+    source="# Work\r\n## Tasks\r\n- [ ] One\r\n- [x] Two\r\n\r\n### Child\r\nKeep\r\n## Tasks\r\nDifferent"
+    text,sections=put(source)
+    assert p["section_body"](text,sections[1])=="- [ ] One\n- [x] Two"
+    edit(name,1,"- [x] One\n- [ ] Changed")
+    assert note.read_bytes()==source.replace("[ ] One","[x] One").replace("[x] Two","[ ] Changed").encode()
+    edit(name,3,"New last line")
+    assert note.read_bytes().endswith(b"## Tasks\r\nNew last line")
+    edit(today,0,"* call back",True)
+    assert (vault/today).read_text()=="## Tasks\n* call back\n## Journal\n"
+    put("# Empty\n## Next\nKeep\n")
+    edit(name,0,"Hello")
+    assert note.read_text()=="# Empty\nHello\n## Next\nKeep\n"
+    text,sections=put("# Heading\nOld\n")
+    note.write_text("# Heading\nExternal\n")
+    for body,selection in [("Modified",(text,sections[0],False)),("Modified",None),("",(text,sections[0],False))]:
+        try:
+            p["append_note"](vault,name,"",body,selection=selection,editing=True)
+            raise AssertionError("Unexpected section replacement")
+        except ValueError:
+            assert note.read_text()=="# Heading\nExternal\n"
+    print("PASS direct section edits, tasks, duplicate headings, CRLF, daily notes and conflict handling")

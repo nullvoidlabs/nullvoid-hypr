@@ -113,7 +113,8 @@ NULLVOID_VAULT="$HOME/Documents/My Vault" ~/.local/bin/nv-panel capture
 ~~~
 
 - Choose a destination with **Ctrl+1** for a new note, **Ctrl+2** for an existing note or **Ctrl+3** for today. **Ctrl+L** opens the folder or note picker.
-- In Append or Today, open **Add to** with **Ctrl+H**. Search existing Markdown headings (# through ######) or leave **End of note** selected. Parent headings and line numbers help distinguish duplicates. The read-only preview shows the selected section up to the next heading, including when the next heading is nested.
+- In Append or Today, open **Add to** with **Ctrl+H**. Search existing Markdown headings (# through ######) or leave **End of note** selected. Parent headings and line numbers help distinguish duplicates. The preview shows the selected section up to the next heading, including when the next heading is nested.
+- Choose **Edit section** before typing an append draft. Click checkboxes to toggle tasks, edit the text, use **Ctrl+Z** to undo and **Ctrl+Enter** to save. The heading and other sections stay in place. **Cancel edit** returns to Append. Quick Capture blocks empty replacements and keeps your draft open if the note changes on disk. Copy your changes before canceling and reopening a conflicting section.
 - **Continue list** appears when the section ends in a bullet, numbered item or checkbox. Leave it on for one item per plain line, or uncheck it to add regular Markdown. If the note changes while you write, review the refreshed section before saving again. Section previews support UTF-8 notes up to 8 MiB.
 - Type `[[` to search by note name or folder. Use the arrow keys and Enter or Tab to link the selected note. Escape dismisses suggestions.
 - Paste images with **Ctrl+V**. Click a thumbnail to enlarge it. Use **Ctrl+Shift+V** for plain text, **Ctrl+B** and **Ctrl+I** for emphasis, and **Ctrl+E** to inspect Markdown.

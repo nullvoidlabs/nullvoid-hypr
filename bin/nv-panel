@@ -398,7 +398,25 @@ def insert_section(text,section,body,continue_list):
     return before+tail+join+addition.replace("\n",nl)+(blank or nl)+text[section.end:]
 
 
-def replace_section(directory,name,fd,info,selection,body):
+def section_body(original,section):
+    return original[section.start:section.end].rstrip("\r\n").replace("\r\n","\n")
+
+
+def edited_section(original,section,body):
+    """Keep the heading, surrounding sections and their separators intact."""
+    nl="\r\n" if "\r\n" in original else "\n"
+    before=original[:section.start]
+    if not before.endswith("\n"):
+        before+=nl
+    old=original[section.start:section.end]
+    separator=old[len(old.rstrip("\r\n")):]
+    if section.end<len(original) and not separator:
+        separator=nl
+    content=body.replace("\r\n","\n").rstrip("\n").replace("\n",nl)
+    return before+content+separator+original[section.end:]
+
+
+def replace_section(directory,name,fd,info,selection,body,editing=False):
     import secrets,stat
     original,section,continue_list=selection
     encoded=original.encode()
@@ -408,7 +426,10 @@ def replace_section(directory,name,fd,info,selection,body):
                 or current.st_size!=len(encoded) or os.pread(fd,len(encoded),0)!=encoded):
             raise SectionChanged("Note changed. Select the heading again to review the latest text.")
     check()
-    data=insert_section(original,section,body,continue_list).encode()
+    if editing:
+        data=edited_section(original,section,body).encode()
+    else:
+        data=insert_section(original,section,body,continue_list).encode()
     tmp=".capture-"+secrets.token_hex(16)+".tmp"
     out=os.open(tmp,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600,dir_fd=directory)
     try:
@@ -424,10 +445,12 @@ def replace_section(directory,name,fd,info,selection,body):
         raise
 
 
-def append_note(vault, relative, title, body, daily=False, selection=None):
+def append_note(vault, relative, title, body, daily=False, selection=None, editing=False):
     import fcntl, stat
+    if editing and not selection:
+        raise ValueError("Choose a section before editing.")
     if not body.strip():
-        raise ValueError("Write something to append first.")
+        raise ValueError("Keep some text in the section." if editing else "Write something to append first.")
     if not relative or relative.is_absolute() or relative.suffix.casefold() != ".md":
         raise ValueError("Choose an existing Markdown note.")
     if daily and relative != daily_path(vault):
@@ -456,7 +479,7 @@ def append_note(vault, relative, title, body, daily=False, selection=None):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("Choose a regular Markdown file without linked copies.")
             if selection:
-                return replace_section(directory,relative.name,fd,info,selection,body)
+                return replace_section(directory,relative.name,fd,info,selection,body,editing)
             tail = os.pread(fd, 8, max(0, info.st_size - 8))
             nl = "\r\n" if b"\r\n" in tail else "\n"
             if info.st_size and not tail.endswith(b"\n"):
@@ -1193,14 +1216,15 @@ class LiveEditor(Gtk.TextView):
                     self.paint("quiet",a,end)
                 continue
             head=re.match(r"^(#{1,6})[ \t]+(?=\S)",line)
-            task=re.match(r"^([-*+] +\[([ xX])\]) +",line)
+            task=re.match(r"^( {0,3}[-*+] +\[([ xX])\])(?: +|$)",line)
             if head:
                 self.paint("h"+str(len(head[1])),a,end)
                 self.marker(a,a+head.end())
             elif task:
                 checked=task[2].lower()=="x"
                 self.paint("task",a,end)
-                self.paint("hidden",a,a+task.end())
+                indent=len(line)-len(line.lstrip(" "))
+                self.paint("hidden",a+indent,a+task.end())
                 if checked:
                     self.paint("strike",a+task.end(),end)
                 self.tasks.append((a,a+task.start(2),checked))
@@ -1389,12 +1413,15 @@ class Capture(Popup):
         self.title_field=Gtk.Entry(placeholder_text="Title (optional)",has_frame=False)
         self.title_field.add_css_class("note-title")
         self.title_field.connect("activate",lambda *_:self.editor.grab_focus())
+        self.editing=False
+        self.edit_base=""
         self.request_id=0
         self.needs_section=False
         self.sections=[]
         self.section=None
         self.section_row=box(gap=8)
-        self.section_row.append(label("Add to","value"))
+        self.section_label=label("Add to","value")
+        self.section_row.append(self.section_label)
         self.section_picker=Gtk.DropDown(hexpand=True,enable_search=True)
         self.section_picker.set_search_match_mode(Gtk.StringFilterMatchMode.SUBSTRING)
         factory=Gtk.SignalListItemFactory()
@@ -1413,6 +1440,9 @@ class Capture(Popup):
         self.section_row.append(self.section_picker)
         self.continue_list=Gtk.CheckButton(label="Continue list",tooltip_text="Add the next bullet, number or checkbox to each plain line")
         self.section_row.append(self.continue_list)
+        self.edit_button=Gtk.Button(label="Edit section")
+        self.edit_button.connect("clicked",self.toggle_edit)
+        self.section_row.append(self.edit_button)
         inner.append(self.section_row)
         self.preview_scroll=Gtk.ScrolledWindow(min_content_height=68,max_content_height=68,
                                                hscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -1513,6 +1543,62 @@ class Capture(Popup):
             self.section_picker.set_tooltip_text("Search headings · Ctrl+H" if self.sections else "No headings in this note")
         self.work(read,ready)
 
+    def toggle_edit(self,*_):
+        if not self.section or self.pasting or self.dialog:
+            return
+        if self.editing:
+            if not self.edit_changed():
+                self.leave_edit()
+                return
+            dialog=Adw.AlertDialog(heading="Discard section changes?",
+                                   body="Your original note will stay unchanged.")
+            dialog.add_response("cancel","Keep editing")
+            dialog.add_response("discard","Discard changes")
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+            dialog.set_response_appearance("discard",Adw.ResponseAppearance.DESTRUCTIVE)
+            def reply(_,response):
+                self.dialog=None
+                if response=="discard":
+                    self.leave_edit()
+            dialog.connect("response",reply)
+            self.dialog=dialog
+            dialog.present(self)
+            return
+        if self.buf.get_char_count() or self.title_field.get_text():
+            self.problem("Save or clear your append draft before editing this section.")
+            return
+        self.edit_base=section_body(self.original,self.section)
+        self.set_editing(True)
+        self.preview_scroll.set_visible(False)
+        self.continue_list.set_visible(False)
+        self.buf.set_text(self.edit_base)
+        self.buf.place_cursor(self.buf.get_start_iter())
+        self.hint.set_text("Click a checkbox to toggle   ·   Ctrl+Z  Undo   ·   Ctrl+Enter  Save changes")
+        self.update_ready()
+
+    def edit_changed(self):
+        return self.buf.get_text(*self.buf.get_bounds(),True)!=self.edit_base
+
+    def set_editing(self,active):
+        self.editing=active
+        self.error.set_visible(False)
+        for widget in (*self.modes.values(),self.notes,self.section_picker):
+            widget.set_sensitive(not active)
+        self.section_label.set_text("Editing" if active else "Add to")
+        self.edit_button.set_label("Cancel edit" if active else "Edit section")
+        self.savebtn.get_child().get_last_child().set_text("Save changes" if active else "Append")
+        self.editor.grab_focus()
+
+    def leave_edit(self):
+        self.set_editing(False)
+        self.edit_base=""
+        self.images.clear()
+        self.image_count.set_visible(False)
+        self.buf.set_text("")
+        self.load_sections()
+        self.update_ready()
+
     def open_sections(self):
         if self.section_row.get_visible() and self.section_picker.get_sensitive():
             self.section_picker.grab_focus()
@@ -1526,6 +1612,7 @@ class Capture(Popup):
             self.update_ready()
         section=self.sections[index-1] if 0<index<=len(self.sections) else None
         self.section=section
+        self.edit_button.set_visible(bool(section))
         self.preview_scroll.set_visible(bool(section))
         self.editor_scroll.set_min_content_height(64 if section else 124)
         self.hint.set_text("Ctrl+H  Heading   ·   Ctrl+L  Note   ·   Ctrl+Enter  Append" if self.section_row.get_visible()
@@ -1556,7 +1643,7 @@ class Capture(Popup):
         GLib.idle_add(focus)
 
     def set_mode(self,mode,open_picker=True):
-        if self.dialog is not None:
+        if self.editing or self.dialog is not None:
             return
         if mode != "append":
             self.notes.popdown()
@@ -1587,7 +1674,9 @@ class Capture(Popup):
             self.image_count.set_tooltip_text("Images are written with the note on Ctrl+Enter.")
             self.image_count.set_visible(bool(count))
         target = self.mode!="append" or self.notes.selected is not None
-        self.savebtn.set_sensitive(bool(self.options and target and not self.needs_section and not self.pasting and self.buf.get_char_count()))
+        self.edit_button.set_sensitive(not self.pasting)
+        ready=self.buf.get_char_count() and (not self.editing or self.edit_changed())
+        self.savebtn.set_sensitive(bool(self.options and target and not self.needs_section and not self.pasting and ready))
 
     def paste(self,plain=False):
         if not self.pasting:
@@ -1615,6 +1704,8 @@ class Capture(Popup):
         return False
 
     def pick(self):
+        if self.editing:
+            return
         if self.mode=="new":
             self.picker.grab_focus()
             self.picker.activate()
@@ -1625,6 +1716,8 @@ class Capture(Popup):
 
     def save(self):
         if self.saved or not self.options or self.pasting or self.dialog or self.needs_section:
+            return
+        if self.editing and not self.edit_changed():
             return
         title=self.title_field.get_text()
         body=self.buf.get_text(*self.buf.get_bounds(),True)
@@ -1641,9 +1734,12 @@ class Capture(Popup):
                 else:
                     path=self.daily if self.mode=="today" else self.notes.selected
                     selection=(self.original,self.section,self.continue_list.get_active()) if self.section else None
-                    append_note(VAULT,path,title,body,self.mode=="today",selection)
+                    append_note(VAULT,path,title,body,self.mode=="today",selection,editing=self.editing)
                     saved=VAULT/path
         except SectionChanged as exc:
+            if self.editing:
+                self.problem("Note changed outside Quick Capture. Copy your edits, then cancel and reopen the section.")
+                return
             self.load_sections(conflict=True)
             self.update_ready()
             self.problem(exc)
@@ -1659,10 +1755,12 @@ class Capture(Popup):
         if self.pasting:
             self.problem("Finishing paste. Please wait a moment.")
             return True
-        if self.saved or not (self.buf.get_char_count() or self.title_field.get_text()):
+        dirty=self.edit_changed() if self.editing else self.buf.get_char_count() or self.title_field.get_text()
+        if self.saved or not dirty:
             return super().ask_close()
         if self.dialog is None:
-            d=Adw.AlertDialog(heading="Discard this note?",body="This capture hasn’t been saved to Obsidian.")
+            d=Adw.AlertDialog(heading="Discard section changes?" if self.editing else "Discard this note?",
+                              body="This capture hasn’t been saved to Obsidian.")
             d.add_response("cancel","Keep writing")
             d.add_response("discard","Discard")
             d.set_default_response("cancel")
