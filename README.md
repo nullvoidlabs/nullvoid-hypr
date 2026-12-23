@@ -113,6 +113,8 @@ NULLVOID_VAULT="$HOME/Documents/My Vault" ~/.local/bin/nv-panel capture
 ~~~
 
 - Choose a destination with **Ctrl+1** for a new note, **Ctrl+2** for an existing note or **Ctrl+3** for today. **Ctrl+L** opens the folder or note picker.
+- In Append or Today, open **Add to** with **Ctrl+H**. Search existing Markdown headings (# through ######) or leave **End of note** selected. Parent headings and line numbers help distinguish duplicates. The read-only preview shows the selected section up to the next heading, including when the next heading is nested.
+- **Continue list** appears when the section ends in a bullet, numbered item or checkbox. Leave it on for one item per plain line, or uncheck it to add regular Markdown. If the note changes while you write, review the refreshed section before saving again. Section previews support UTF-8 notes up to 8 MiB.
 - Type `[[` to search by note name or folder. Use the arrow keys and Enter or Tab to link the selected note. Escape dismisses suggestions.
 - Paste images with **Ctrl+V**. Click a thumbnail to enlarge it. Use **Ctrl+Shift+V** for plain text, **Ctrl+B** and **Ctrl+I** for emphasis, and **Ctrl+E** to inspect Markdown.
 - **Ctrl+Enter** saves the note and referenced images. Discarding a draft drops pending attachments. Choose an existing vault-relative attachment directory or the vault root in Obsidian.
@@ -193,7 +195,9 @@ nvctl doctor                            # health check
 
 ```bash
 python3 tests/check_config.py                    # Lua config × Hyprland 0.55/0.56/0.57 registries (60 runs)
-python3 -B tests/notification_links.py\npython3 -m pytest tests/test_nvcore.py tests/test_sync.py tests/test_record.py                         # backend unit tests
+python3 -B tests/notification_links.py
+python3 -B tests/sections.py
+python3 -m pytest tests/test_nvcore.py tests/test_sync.py tests/test_record.py                         # backend unit tests
 bash tests/sandbox_install_test.sh "$(command -v Hyprland)"   # install → reinstall → bad-config → restore
 ```
 
